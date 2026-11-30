@@ -14,6 +14,9 @@
 | Double Buffer、尾波均分与块对角 GEMM | 两种 Double Buffer 写法均触发当前编译器 bytecode 错误；商余均分没有稳定收益，最长工作量不变；真实块对角 GEMM 仍慢约 1.77 倍，均不保留。详见优化记录第 11 节。 |
 | TLE 循环展开与 DSA copy | `loop_unroll_factor=2` 会产生错误结果，已回退；q/k/v/raw_g 的 DSA copy 对拍正确但收益不足约 0.4%，暂不引入手工双缓冲。详见优化记录第 12 节。 |
 | 双 V tile 与归约 | 常量 stride、int32 索引、去 token guard 和合并 q/k 归约均无可用收益；下一 state 的 DSA 预取慢约 10.3%，未保留。双 V 公共预处理已推广到全部 Q2/Q4/Q8 生产形状，key_gate 和 `normalized_k·q` 也在两个 V tile 间复用，十个形状延迟下降约 5.3%–9.5%。详见优化记录第 13、14 节。 |
+| 公平宏基线与 last-token 计算 | Ascend pytest 改用独立 native 子进程开宏、Gems 主进程关宏，避免编译缓存和全局调度状态交叉污染。借鉴 native 的最后一拍计算，静态窗口最后一个 token 不再执行无用的 state decay/rank-one 更新；Q2 延迟下降 9.09%–11.94%，公平 SpeedUp 约 1.36×。详见优化记录第 15 节。 |
+| native 启发的后续实验 | 4/8 warps 没有稳定差异，保留 8；满窗去 guard 在全部生产形状回退，Q2 慢约 8.2%–9.8%；NULL 提前返回仍触发 Ascend 指针转换编译错误，均不保留。A5 `BV=128` 仍需 A5 真机验证。详见优化记录第 16 节。 |
+| BV32 与公共预处理标量化 | BV32 在全部生产形状回退，恢复 BV64。`normalized_k·q` 改为原始 `k·q` 乘 q/k 归一化标量，减少 K 维向量乘法；Q4 再降约 2.7%–3.0%，Q2/B256 再降约 1.2%，予以保留。last-token 权重跨 V tile 外提未通过精度，已回退。详见优化记录第 17 节。 |
 
 跨平台版本对应、提交号、采集命令及验证范围见[优化记录第 8 节](kda_recoverssm_verify_optimization.md#8-多平台精度和性能基线2026-11-25)，Ascend 宏问题和 persistent 设计见[优化记录第 9 节](kda_recoverssm_verify_optimization.md#9-ascend-独立后端与-persistent-vector-优化2026-11-26)，去 mask、dot 评估及最新性能见[优化记录第 10 节](kda_recoverssm_verify_optimization.md#10-ascend-skills满-tile-去-mask-与-tlparallel2026-11-26)，Double Buffer、尾波均分和块对角 GEMM 试验见[优化记录第 11 节](kda_recoverssm_verify_optimization.md#11-后续优化试验double-buffer尾波均分和块对角-gemm2026-11-26)，TLE 循环展开与 DSA copy 试验见[优化记录第 12 节](kda_recoverssm_verify_optimization.md#12-tle-文档导向实验循环展开与-dsa-activation-copy2026-11-26)，双 V tile 和归约试验见[优化记录第 13 节](kda_recoverssm_verify_optimization.md#13-q2b32-标量双-v-tile-与归约实验2026-11-27)，全生产形状推广见[优化记录第 14 节](kda_recoverssm_verify_optimization.md#14-双-v-公共预处理推广到全部生产-shape2026-11-27)。以下保留 `d934b34` 时的判断和实验设计，便于追溯每项建议的依据。
 

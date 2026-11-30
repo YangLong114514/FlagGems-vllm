@@ -84,6 +84,19 @@ def _kda_prepared_step(state, normalized_k, q, v, decay, beta):
 
 
 @triton.jit
+def _kda_prepared_last_step(
+    state, normalized_k, q, v, decay, beta, normalized_k_q
+):
+    weighted_k = normalized_k * decay
+    weighted_q = q * decay
+    correction = v - tl.sum(state * weighted_k[None, :], axis=1)
+    correction *= beta
+    out = tl.sum(state * weighted_q[None, :], axis=1)
+    out += correction * normalized_k_q
+    return correction, out
+
+
+@triton.jit
 def _ascend_kda_recoverssm_verify_pair_kernel(
     q_ptr,
     k_ptr,
@@ -179,9 +192,11 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
             mask=token_valid,
             other=0.0,
         ).to(tl.float32)
-        q *= tl.rsqrt(tl.sum(q * q) + 1e-6) * (K**-0.5)
-        normalized_k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
-        normalized_k_q = tl.sum(normalized_k * q)
+        q_scale = tl.rsqrt(tl.sum(q * q) + 1e-6) * (K**-0.5)
+        k_scale = tl.rsqrt(tl.sum(k * k) + 1e-6)
+        normalized_k_q = tl.sum(k * q) * (k_scale * q_scale)
+        q *= q_scale
+        normalized_k = k * k_scale
         gate = _kda_gate(raw_g, dt_bias, A, lower_bound, USE_LOWER_BOUND)
         tl.store(
             kg_cache_ptr
@@ -316,10 +331,21 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
                     normalized_k_q = normalized_k_q7
                     decay = decay7
                     beta = beta7
-                state, correction, state_q = _kda_prepared_step(
-                    state, normalized_k, q, v, decay, beta
-                )
-                out = state_q + correction * normalized_k_q
+                if token_offset == SPEC_QUERY_LEN - 1:
+                    correction, out = _kda_prepared_last_step(
+                        state,
+                        normalized_k,
+                        q,
+                        v,
+                        decay,
+                        beta,
+                        normalized_k_q,
+                    )
+                else:
+                    state, correction, state_q = _kda_prepared_step(
+                        state, normalized_k, q, v, decay, beta
+                    )
+                    out = state_q + correction * normalized_k_q
                 tl.store(
                     out_ptr + token * stride_out_token + pid_h * V + current_offs_v,
                     out,

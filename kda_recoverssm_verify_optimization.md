@@ -558,3 +558,129 @@ out = decayed_state · q + correction * (normalized_k · q)
 | k3_tp2_mtp1_bs64 | 0.641007 | 89.238 | 0.508 |
 | k3_tp1_mtp1_bs8 | 0.164569 | 22.173 | 0.729 |
 | k3_tp1_spec3_bs16 | 0.628691 | 43.515 | 0.568 |
+
+
+## 15. 公平 native 宏基线与 last-token 优化（2026-11-27）
+
+### 15.1 pytest 中的 native/Gems 进程隔离
+
+第 9–14 节的 Ascend 标准 pytest 表中，native 受全局宏被清除的影响，出现了约 11–89× 的同机 SpeedUp；这些数值不能作为纯 kernel 优化收益。当前性能用例在 Ascend `kernel` 模式下改为：native 在独立 Python 子进程中固定 `TRITON_ALL_BLOCKS_PARALLEL=1`，使用独立 `TRITON_CACHE_DIR`；Gems 在 pytest 主进程中明确删除该变量。native 子进程延迟回填为框架的 `latency_base`，因此原表格和 JSON 继续按 `native / Gems` 计算 SpeedUp。其他后端及非 `kernel` 模式不变。[性能用例](benchmark/test_kda_recoverssm_verify.py)
+
+```bash
+PYTHONPATH=src python -m pytest -q -s \
+  benchmark/test_kda_recoverssm_verify.py \
+  --level core --base-data tools/kda_recoverssm_verify_base.json
+```
+
+不能用同进程“先开宏测 native、再关宏测 Gems”替代该方案，因为 Triton 编译缓存和 Ascend 全局调度状态会交叉污染。隔离后，第 14 节双 V 实现的公平 SpeedUp 为 1.111–1.243×，而不是此前宏未开启的 native 所产生的数量级差异。
+
+### 15.2 native 最后一拍的无状态更新计算
+
+native verify 将最后一个 token 单独处理，只用 `state·(normalized_k*decay)` 和 `state·(q*decay)` 计算 correction 与输出，不再生成后续不会使用的最终 state。当前双 V 路径据此新增 `_kda_prepared_last_step`：静态窗口最后一拍直接计算输出，跳过整份 `[BV,K]` state 的 decay 和 rank-one 更新。较短 ragged 请求仍走原递推，NULL 和 records 语义不变；非最后 token 仍保留公共预处理及双 V 复用。[Ascend kernel](src/flaggems_vllm/runtime/backend/_ascend/ops/kda_recoverssm_verify.py) · native 参考 `vllm_ascend/ops/triton/kda/recoverssm.py`
+
+### 15.3 十组生产 Shape 实测
+
+下表使用第 15.1 节的公平 pytest 口径，时间单位为微秒。“优化前”为第 14 节双 V 路径在同口径下的复测，“优化后”为加入 last-token 专用计算后的结果。
+
+| Case | 优化前 Gems | 优化后 Gems | 延迟下降 | 最新 SpeedUp |
+| --- | ---: | ---: | ---: | ---: |
+| k3_tp8_mtp1_bs32 | 85.929 | 78.117 | 9.09% | 1.364× |
+| k3_tp8_mtp1_bs128 | 322.027 | 287.034 | 10.87% | 1.364× |
+| k3_tp8_mtp1_bs256 | 647.777 | 575.283 | 11.19% | 1.358× |
+| k3_tp8_spec3_bs32 | 164.357 | 161.778 | 1.57% | 1.197× |
+| k3_tp8_spec3_bs128 | 628.042 | 621.949 | 0.97% | 1.169× |
+| k3_tp8_win8_bs32 | 330.825 | 325.327 | 1.66% | 1.128× |
+| k3_tp4_mtp1_bs64 | 321.506 | 288.171 | 10.37% | 1.359× |
+| k3_tp2_mtp1_bs64 | 649.792 | 572.232 | 11.94% | 1.365× |
+| k3_tp1_mtp1_bs8 | 164.499 | 148.542 | 9.70% | 1.359× |
+| k3_tp1_spec3_bs16 | 630.308 | 621.669 | 1.37% | 1.170× |
+
+Q2 的收益最明显，公平 SpeedUp 提升至约 1.36×；Q4/Q8 也有小幅改善。功能测试为 92 passed，性能测试为 1 passed、十组全部 SUCCESS，生产路径 `no_torch_fallback` 检查为 0 violations。
+
+
+## 16. native 启发的后续参数、满窗与 NULL 实验（2026-11-27）
+
+### 16.1 `num_warps=4/8` 与满窗去 guard
+
+native 使用 `num_warps=4`，当前双 V 路径使用 8。加入第 15 节 last-token 计算后，重新以 Gems-only、相同 `do_bench_npu` 口径比较两者；满窗探针则在 8 warps 下将预处理 mask 和 V 循环 token guard 强制视为真，只测量生产满窗的收益上限，不作为可交付实现。
+
+| Case | 8 warps 安全路径 | 4 warps 安全路径 | 8 warps 满窗去 guard 探针 |
+| --- | ---: | ---: | ---: |
+| k3_tp8_mtp1_bs32 | 78.117 µs | 78.081 µs | 84.515 µs |
+| k3_tp8_mtp1_bs128 | 287.034 µs | 287.076 µs | 315.141 µs |
+| k3_tp8_mtp1_bs256 | 575.283 µs | 575.009 µs | 624.356 µs |
+| k3_tp8_spec3_bs32 | 161.778 µs | 161.970 µs | 164.412 µs |
+| k3_tp8_spec3_bs128 | 621.949 µs | 618.139 µs | 627.303 µs |
+| k3_tp8_win8_bs32 | 325.327 µs | 325.487 µs | 339.843 µs |
+| k3_tp4_mtp1_bs64 | 288.171 µs | 287.563 µs | 313.389 µs |
+| k3_tp2_mtp1_bs64 | 572.232 µs | 574.905 µs | 626.616 µs |
+| k3_tp1_mtp1_bs8 | 148.542 µs | 148.375 µs | 161.375 µs |
+| k3_tp1_spec3_bs16 | 621.669 µs | 620.199 µs | 628.555 µs |
+
+4 warps 与 8 warps 的多数差异在约 ±0.5% 内，没有稳定胜者，因此保留现有单一 8-warp 配置，不增加 autotune 候选。满窗去 guard 在所有形状上都更慢：Q2 回退约 8.2%–9.8%，Q8/B32 回退约 4.5%，Q4 也没有收益。当前编译器对带 guard 的静态展开生成了更好的调度，因此不引入满窗/ragged 双路径，探针已完全移除。
+
+### 16.2 NULL 提前返回仍不可用于当前 JIT helper
+
+再次尝试在 pair helper 写完 NULL 零输出后直接 `return`，三个 Gems NULL 用例均在 `ConvertTritonIRToLinalgIR` 阶段失败，报指针参数 `memref` 到 `!tt.ptr` 的 unresolved materialization 无法合法化。这与第 9.3 节记录的限制一致。已恢复“安全读取槽位 0、query_len 置零”的实现，回退后 NULL 相关测试为 6 passed。该方向不影响十组无 NULL 的生产形状，不再继续引入额外控制流。
+
+本节没有保留新的 kernel 或配置改动，最终性能仍为第 15.3 节结果。native 的 A5 `BV=128` 分支只适用于 `is_950()`，当前 Ascend910B4-1 无法验证，不能据此替换本机已验证的双 BV64 路径。
+
+
+## 17. BV32 与公共预处理标量化实验（2026-11-27）
+
+### 17.1 BV32 不适合当前双 V 结构
+
+双 V 路径本身支持将 BV 改为 32，使每个 `(request, head)` 顺序处理四个 V tile，并让公共预处理在更多 tile 间复用。实测虽然 state/UB 占用下降，但额外的 V 循环、state 读写和地址计算在所有生产形状上都造成回退，因此恢复 BV64。
+
+### 17.2 原始 `k·q` 乘归一化标量
+
+公共预处理原来先分别缩放 q、k，再计算 `sum(normalized_k * normalized_q)`。改为：
+
+```python
+q_scale = tl.rsqrt(tl.sum(q * q) + 1e-6) * (K**-0.5)
+k_scale = tl.rsqrt(tl.sum(k * k) + 1e-6)
+normalized_k_q = tl.sum(k * q) * (k_scale * q_scale)
+q *= q_scale
+normalized_k = k * k_scale
+```
+
+这样点积只需要一份原始 K 维乘积，归一化系数缩为标量乘法；归约次数不变，q/k 本身仍按原公式归一化。下表均为 BV64、8 warps、Gems-only 的相同 `do_bench_npu` 口径。
+
+| Case | 第 15 节 last-token | BV32 | 原始 `k·q` 标量化 |
+| --- | ---: | ---: | ---: |
+| k3_tp8_mtp1_bs32 | 78.117 µs | 92.311 µs | 77.862 µs |
+| k3_tp8_mtp1_bs128 | 287.034 µs | 344.700 µs | 286.924 µs |
+| k3_tp8_mtp1_bs256 | 575.283 µs | 686.439 µs | 568.162 µs |
+| k3_tp8_spec3_bs32 | 161.778 µs | 206.691 µs | 157.551 µs |
+| k3_tp8_spec3_bs128 | 621.949 µs | 759.721 µs | 604.526 µs |
+| k3_tp8_win8_bs32 | 325.327 µs | 375.155 µs | 324.538 µs |
+| k3_tp4_mtp1_bs64 | 288.171 µs | 345.666 µs | 286.946 µs |
+| k3_tp2_mtp1_bs64 | 572.232 µs | 687.095 µs | 571.290 µs |
+| k3_tp1_mtp1_bs8 | 148.542 µs | 177.209 µs | 148.011 µs |
+| k3_tp1_spec3_bs16 | 621.669 µs | 755.553 µs | 603.257 µs |
+
+原始 `k·q` 标量化对 Q4 的收益最明显，B128 和 TP1/B16 再下降约 2.7%–3.0%；Q2/B256 再下降约 1.2%，其他形状也有小幅改善或不回退，因此保留。目标 Q2/B32 的 6 项 native 对拍先行通过。
+
+### 17.3 last-token 权重外提未通过精度
+
+进一步把最后一拍的 `normalized_k*decay` 和 `q*decay` 从两个 V tile 移到公共预处理，虽然代数上与 native 相同，但目标用例出现明显的 correction 和输出误差，不能作为可交付优化。已完整回退该变化，保留每个 V tile 内计算 last-token 权重的第 15 节路径；最终候选仅叠加第 17.2 节的标量化。
+
+
+### 17.4 最终公平性能与验证
+
+最终候选通过全部 92 项功能测试，并按第 15.1 节的 native 开宏、Gems 不开宏独立进程口径完成标准 pytest：1 passed，十组全部 SUCCESS。
+
+| Case | native 开宏 | 最终 Gems | SpeedUp |
+| --- | ---: | ---: | ---: |
+| k3_tp8_mtp1_bs32 | 106.521 µs | 77.990 µs | 1.366× |
+| k3_tp8_mtp1_bs128 | 389.844 µs | 286.354 µs | 1.361× |
+| k3_tp8_mtp1_bs256 | 780.771 µs | 573.861 µs | 1.361× |
+| k3_tp8_spec3_bs32 | 193.087 µs | 157.267 µs | 1.228× |
+| k3_tp8_spec3_bs128 | 725.614 µs | 601.683 µs | 1.206× |
+| k3_tp8_win8_bs32 | 366.881 µs | 324.954 µs | 1.129× |
+| k3_tp4_mtp1_bs64 | 391.981 µs | 287.084 µs | 1.365× |
+| k3_tp2_mtp1_bs64 | 778.587 µs | 572.280 µs | 1.360× |
+| k3_tp1_mtp1_bs8 | 201.399 µs | 148.037 µs | 1.360× |
+| k3_tp1_spec3_bs16 | 726.619 µs | 602.507 µs | 1.206× |
+
+原始 `k·q` 标量化将 Q4 的公平 SpeedUp 从第 15 节约 1.17–1.20× 提升至约 1.21–1.23×，Q2 保持约 1.36×。生产路径 `no_torch_fallback` 检查为 0 violations，`py_compile` 和 `git diff --check` 通过。

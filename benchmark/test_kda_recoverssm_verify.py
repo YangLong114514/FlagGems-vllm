@@ -2,12 +2,18 @@
 # Copyright 2026 FlagOS Contributors
 """KDA RecoverSSM verify benchmark using the repository's latency protocols."""
 
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
 import pytest
 import torch
 
 import flaggems_vllm as gems
 from baseline import kda_recoverssm_verify as baseline
-from benchmark import base
+from benchmark import base, consts
 from benchmark import conftest as bench_config
 from benchmark.base import Benchmark
 from flaggems_vllm.runtime import torch_device_fn
@@ -18,6 +24,64 @@ from tests.test_kda_recoverssm_verify import (
     records_by_request,
     reference,
 )
+
+_NATIVE_RESULT_PREFIX = "KDA_NATIVE_LATENCY_MS="
+_NATIVE_BENCHMARK_SOURCE = r"""
+import json
+import os
+import sys
+
+import torch
+import torch_npu  # noqa: F401
+from triton.backends.ascend.testing import do_bench_npu
+
+from baseline import kda_recoverssm_verify as baseline
+
+os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = "1"
+case = baseline.Case(**json.loads(sys.argv[1]))
+dtype = getattr(torch, sys.argv[2])
+device = torch.device("npu", int(sys.argv[3]))
+torch.npu.set_device(device)
+native = baseline.native()
+inputs = baseline.build(case, dtype, device, vendor="ascend", for_native=True)
+inputs["out"] = torch.empty_like(inputs["v"])
+latency = do_bench_npu(lambda: native(**inputs))
+print("KDA_NATIVE_LATENCY_MS=" + json.dumps(float(latency)))
+"""
+
+
+def _ascend_native_latency(case, dtype, device_index):
+    """Time native with global parallelism isolated from the FlagGems process."""
+    env = os.environ.copy()
+    env["TRITON_ALL_BLOCKS_PARALLEL"] = "1"
+    with tempfile.TemporaryDirectory(prefix="kda-native-parallel-") as cache_dir:
+        env["TRITON_CACHE_DIR"] = cache_dir
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _NATIVE_BENCHMARK_SOURCE,
+                json.dumps(case._asdict()),
+                str(dtype).split(".")[-1],
+                str(device_index),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "Ascend native subprocess failed:\n"
+            f"{completed.stdout}\n{completed.stderr}"
+        )
+    for line in reversed(completed.stdout.splitlines()):
+        if line.startswith(_NATIVE_RESULT_PREFIX):
+            return float(line[len(_NATIVE_RESULT_PREFIX) :])
+    raise RuntimeError(
+        "Ascend native subprocess returned no latency:\n"
+        f"{completed.stdout}\n{completed.stderr}"
+    )
 
 
 class KDARecoverSSMVerifyBenchmark(Benchmark):
@@ -87,16 +151,31 @@ class KDARecoverSSMVerifyBenchmark(Benchmark):
         assert_records_match(
             self.case, kwargs, records_by_request(kwargs), ref_corr, written
         )
+        if (
+            op is self.torch_op
+            and gems.vendor_name == "ascend"
+            and bench_config.Config.mode == consts.BenchMode.KERNEL
+        ):
+            return _ascend_native_latency(
+                self.case, self.dtype, torch_device_fn.current_device()
+            )
         return super().get_latency(op, *args, **kwargs)
 
 
 def _run_benchmark():
-    KDARecoverSSMVerifyBenchmark(
-        op_name=baseline.OP_NAME,
-        torch_op=baseline.native(),
-        gems_op=gems.kda_recoverssm_verify,
-        is_inplace=baseline.IS_INPLACE,
-    ).run()
+    with pytest.MonkeyPatch.context() as patch:
+        if gems.vendor_name == "ascend":
+            patch.delenv("TRITON_ALL_BLOCKS_PARALLEL", raising=False)
+            print(
+                "[KDA timing] native: TRITON_ALL_BLOCKS_PARALLEL=1 "
+                "in an isolated subprocess; FlagGems: disabled"
+            )
+        KDARecoverSSMVerifyBenchmark(
+            op_name=baseline.OP_NAME,
+            torch_op=baseline.native(),
+            gems_op=gems.kda_recoverssm_verify,
+            is_inplace=baseline.IS_INPLACE,
+        ).run()
 
 
 def _run_metax_benchmark(config):
