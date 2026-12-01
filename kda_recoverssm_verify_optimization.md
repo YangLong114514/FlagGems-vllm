@@ -684,3 +684,33 @@ normalized_k = k * k_scale
 | k3_tp1_spec3_bs16 | 726.619 µs | 602.507 µs | 1.206× |
 
 原始 `k·q` 标量化将 Q4 的公平 SpeedUp 从第 15 节约 1.17–1.20× 提升至约 1.21–1.23×，Q2 保持约 1.36×。生产路径 `no_torch_fallback` 检查为 0 violations，`py_compile` 和 `git diff --check` 通过。
+
+
+## 18. 最新 main 默认宏状态与同进程计时简化（2026-12-01）
+
+### 18.1 最新 main 的有效默认状态
+
+在最新 `origin/main` 的 `0ec8bb1` 上，以当前 Ascend 环境启动全新 Python 进程，实测环境变量为：导入前 `None`，`import flag_gems` 后为 `1`，完整 `import flaggems_vllm` 后仍为 `1`。因此编译器虽然在变量缺省时默认关闭，但最新 main 在该环境下的框架导入后有效状态为开启。deep_gemm 等模块仍有局部清除或保护逻辑，具体 kernel 以实际编译时的状态为准。
+
+### 18.2 当前 KDA 实现可以双方同进程开宏
+
+第 15 节的双进程方案用于隔离旧实现和编译状态污染。当前最终实现显式使用 `enable_auto_blockify=False`，persistent 循环和 `tl.parallel` 不依赖全局宏。为验证该隔离是否仍然必要，在全新共享 Triton cache 中，让 native 和 Gems 在同一进程、首次编译前均固定 `TRITON_ALL_BLOCKS_PARALLEL=1`，十组生产输入的输出和 records 对拍全部通过，性能没有回退。
+
+随后在完整功能测试预导入完成后显式设置宏为 1，并使用全新 cache，92 项功能测试全部通过。因此当前版本不再需要通过双进程来获得可靠对比，pytest 已改为 native/Gems 同进程开宏，双方直接使用仓库原生 `Benchmark.get_latency`；第 15 节保留为历史排查和对照记录。[当前性能用例](benchmark/test_kda_recoverssm_verify.py)
+
+### 18.3 简化后的标准 pytest 结果
+
+| Case | native 开宏 | Gems 开宏 | SpeedUp |
+| --- | ---: | ---: | ---: |
+| k3_tp8_mtp1_bs32 | 106.045 µs | 77.793 µs | 1.363× |
+| k3_tp8_mtp1_bs128 | 390.544 µs | 286.025 µs | 1.365× |
+| k3_tp8_mtp1_bs256 | 781.183 µs | 568.573 µs | 1.374× |
+| k3_tp8_spec3_bs32 | 192.413 µs | 157.262 µs | 1.224× |
+| k3_tp8_spec3_bs128 | 725.323 µs | 600.978 µs | 1.207× |
+| k3_tp8_win8_bs32 | 367.019 µs | 325.162 µs | 1.129× |
+| k3_tp4_mtp1_bs64 | 390.387 µs | 285.753 µs | 1.366× |
+| k3_tp2_mtp1_bs64 | 777.520 µs | 567.405 µs | 1.370× |
+| k3_tp1_mtp1_bs8 | 201.164 µs | 148.005 µs | 1.359× |
+| k3_tp1_spec3_bs16 | 726.849 µs | 601.835 µs | 1.208× |
+
+标准性能 pytest 为 1 passed、十组全部 SUCCESS，耗时由双进程方案的约 579 秒降为约 125 秒。延迟与第 17.4 节分进程结果一致，说明当前 `enable_auto_blockify=False` 实现不需要靠关闭进程级宏来维持正确性或性能。
