@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import inspect
 
 import pytest
@@ -41,7 +42,7 @@ def _has_histogram_mask():
 
 
 pytestmark = pytest.mark.skipif(
-    not _has_histogram_mask(),
+    vendor_name != "ascend" and not _has_histogram_mask(),
     reason="tl.histogram with mask parameter not available",
 )
 
@@ -287,6 +288,51 @@ def test_persistent_topk_k_values(k, lengths_list, max_seq_len):
     vals_g = _selected_values(logits, indices)
     vals_t = _selected_values(logits, ref)
     torch.testing.assert_close(vals_g, vals_t, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.persistent_topk
+@pytest.mark.skipif(vendor_name != "ascend", reason="Ascend TLE kernel dispatch")
+def test_persistent_topk_ascend_propagates_launch_error(monkeypatch):
+    op = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.persistent_topk"
+    )
+    error = RuntimeError("TLE raw compilation failed")
+
+    def fail(*args):
+        raise error
+
+    monkeypatch.setattr(op, "_persistent_topk_segmerge", fail)
+    logits = torch.empty((1, K + 1), dtype=torch.float32, device=device)
+    lengths = torch.tensor([K + 1], dtype=torch.int32, device=device)
+    indices = torch.empty((1, K), dtype=torch.int32, device=device)
+    workspace = torch.empty(0, dtype=torch.uint8, device=device)
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError) as exc:
+            persistent_topk(logits, lengths, indices, workspace, k=K)
+        assert exc.value is error
+
+
+@pytest.mark.persistent_topk
+@pytest.mark.skipif(vendor_name != "ascend", reason="Ascend proposal-buffer limits")
+@pytest.mark.parametrize(("k", "budget"), [(1024, 48 * 1024), (2048, 128 * 1024)])
+@torch.inference_mode()
+def test_persistent_topk_ascend_short_mtp_batches(k, budget, monkeypatch):
+    op = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.persistent_topk"
+    )
+    # Fit one row at a time so the batch boundary splits an MTP request.
+    monkeypatch.setattr(op, "_PSEGMERGE_BYTE_BUDGET", budget)
+    width = k + 4
+    logits = torch.arange(width, dtype=torch.float32, device=device).repeat(3, 1)
+    lengths = torch.tensor([[3, k + 2, width]], dtype=torch.int32, device=device)
+    indices = torch.empty((3, k), dtype=torch.int32, device=device)
+    workspace = torch.empty(0, dtype=torch.uint8, device=device)
+
+    persistent_topk(logits, lengths, indices, workspace, k=k, max_seq_len=width)
+
+    expected = _torch_ref(logits, [1, k + 1, width], k)
+    torch.testing.assert_close(indices.sort(dim=1).values, expected.sort(dim=1).values)
 
 
 @pytest.mark.persistent_topk
