@@ -43,8 +43,6 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_key_concat_ds_ml
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_moe import (  # noqa: F401
     fused_experts_impl,
-    inplace_fused_experts,
-    outplace_fused_experts,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
@@ -122,7 +120,6 @@ __all__ = [
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "ihc_pre",
-    "inplace_fused_experts",
     "int8_einsum",
     "lightning_indexer",
     "mamba_mixer",
@@ -130,7 +127,6 @@ __all__ = [
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
-    "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
