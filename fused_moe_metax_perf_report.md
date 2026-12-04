@@ -1,7 +1,8 @@
 # FlagGems-vllm fused MoE(MetaX C550)性能分析报告
 
-- 日期:2026-12-04
-- 分支:`feat/fused-moe-metax-opt`(commit `cea5a59`)
+- 日期:2026-12-04(同日更新:新增 mcTracer / mcProfiler 硬件级分析,并修正初版中
+  关于双 kernel 路径范围的结论)
+- 分支:`feat/fused-moe-metax-opt`
 - 硬件:MetaX C550(单卡测试,CUDA_VISIBLE_DEVICES 隔离)
 - 软件:MACA 3.9.0.31,torch 2.10.0+metax3.9.0.8,vLLM 0.29.0 + vllm_metax(mcOpLib 0.4.14)
 - 算子:`flaggems_vllm.fused_experts_impl`(`src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py`)
@@ -16,12 +17,23 @@ num_tokens ∈ {1036, 4108, 4435, 13422, 16384})。
 1. 完整 benchmark:
    `pytest -v -s benchmark/test_fused_moe.py --record json --output benchmark_result_fused_moe.json`
    (kernel 模式,comprehensive 级别,bf16 + fp16,共 20 条用例,全部 SUCCESS)
-2. Kernel 级 profiling:仓库自带 `tools/profile_fused_moe_metax.py`(triton do_bench +
-   torch.profiler 设备侧 kernel 拆解),对全部 10 个 shape 逐一采集(bf16)。
+2. Kernel 级 profiling(全 10 shape):`tools/profile_fused_moe_metax.py`
+   (triton do_bench + torch.profiler 设备侧 kernel 拆解,bf16)。
+3. 时间线分析(mcTracer,对标 Nsight Systems):对代表性 shape
+   (idx0=1036/128、idx7=4108/512 最差、idx9=16384/512 大 M 档)分别采集 gems 与
+   vendor 的 api+stream trace,复现入口 `tools/run_moe_shape_once.py`:
+   `mcTracer -t api,stream python tools/run_moe_shape_once.py --index <i> --impl <gems|vendor>`
+4. 硬件计数器分析(mcProfiler,对标 Nsight Compute,位于
+   `/data/hyy_mctriton/mcProfiler-ubuntu18.04/`):对 idx7、idx9 的 GEMM kernel
+   采集 Summary/ISU/Memory/Workgroup-Memory 全套指标:
+   `mcProfiler perf_exec --cmdline "python tools/run_moe_shape_once.py --index <i> --impl <impl>" --kernelname <fused_moe_kernel|MacaGemmMoe> ...`
+   注意:mcProfiler 与 mcTracer 不能同时跑(性能计数器独占,dmesg 报
+   `failed to alloc all perfcounter`)。
 
-说明:NCU(Nsight Compute)是 NVIDIA 专用工具,不支持 MetaX MACA 平台,因此 kernel 级
-分析采用 torch.profiler + do_bench 方案;本次测试中厂商基线侧 vLLM 也提示缺少
-`E=256,N=128,device_name=MXC550.json` 调优配置,基线同样跑在默认 config 上。
+说明:NCU 是 NVIDIA 专用工具,不支持 MACA;沐曦对应工具链为 mcTracer(时间线)、
+mcProfiler(kernel 计数器),更深的 cycle-trace 需商务渠道申请。本次测试中厂商基线侧
+vLLM 提示缺少 `E=256,N=128,device_name=MXC550.json` 调优配置,基线同样跑在默认
+config 上。
 
 ## 2. 完整 Benchmark 结果(SpeedUp = baseline / gems,>1 为 FlagGems 更快)
 
@@ -59,7 +71,7 @@ fp16:
 ≥13422 tokens 的大 batch 上 FlagGems 反超(最高 1.237x),但 4108/4435 中档 shape 同样
 塌陷(0.489/0.491)。
 
-## 3. Kernel 级 Profiling(bf16,do_bench)
+## 3. Kernel 构成(torch.profiler,bf16,do_bench)
 
 | idx | shape (T, I) | vendor (ms) | gems (ms) | speedup | vendor 有效算力 | gems 有效算力 |
 |---:|---|---:|---:|---:|---:|---:|
@@ -76,35 +88,76 @@ fp16:
 
 (有效算力 = 6·T·topk·H·I / 时延,仅 GEMM 部分。)
 
-kernel 构成:
-
 - 厂商基线:两个 mctlass `MacaGemmMoe` GEMM(gemm1 带 silu 融合 epilogue / gemm2 带
-  router 权重缩放 epilogue)+ `moe_sum_vec_kernel` + `silu_and_mul` + `moe_align_block_size`。
-  GEMM 合计约占设备时间 70–93%,tile 随 M 在 64×128×128 / 128×128×128 间切换。
-- FlagGems:`fused_moe_kernel`(Triton)占设备时间 85–97%,`_qwen_moe_sum_kernel`
-  与厂商 moe_sum 耗时基本持平(如 16384/128:2.04 ms vs 2.03 ms),align 系列
-  4 个 stage 合计 <0.1 ms,可忽略。
+  router 权重缩放 epilogue)+ `moe_sum_vec_kernel` + 独立 `silu_and_mul` +
+  `moe_align_block_size`,GEMM 合计约占设备时间 70–93%。
+- FlagGems:每次调用发射 **2 次** GEMM kernel(gemm1/gemm2,同一 kernel 名),
+  占设备时间 85–97%;`_qwen_moe_sum_kernel` 与厂商 moe_sum 持平,align 4 个
+  stage 合计 <0.1 ms,可忽略。
+- **双 kernel 串行路径(`_metax_pair_fused_moe_kernel` + `fused_moe_kernel`)只出现在
+  inter=128 且 M≈4k 的 idx1/idx2**(48.6%+40.5%);inter=512 的 idx6/idx7 仍是单个
+  `fused_moe_kernel`(~96%)。〔修正:初版报告误将 idx6/7 也归入双 kernel 路径。〕
 
-关键发现 —— 4108/4435 中档 shape 的 kernel 路径不同:
+## 4. mcTracer 时间线分析(稳态迭代,us/迭代)
 
-- 这两个 shape(idx 1/2/6/7)走了 `_metax_pair_fused_moe_kernel` + `fused_moe_kernel`
-  **双 GEMM kernel 串行**路径(48.6% + 40.5%),其余 shape 只有单个
-  `fused_moe_kernel`。双 kernel 路径恰是 speedup 最低(0.565–0.640)的形状,
-  pair kernel 没有带来收益反而多付一次 kernel 开销与更差的占用率。
-- 大 token 档(13422/16384) gems GEMM 有效算力已接近厂商(93–105 vs 115–134 TFLOPS),
-  差距主要在 GEMM 本身约 15–25%;小 token 档(1036)GEMM 差异不大,差距主要来自
-  固定开销占比。
+| shape (T, I) | 实现 | GEMM | moe_sum | silu | align+sort | 迭代总时长 | 设备空闲占比 |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1036, 128 | gems   | 2×250.5 | 28.3 | (融合) | ~13 | ~545 | 2.6% |
+| 1036, 128 | vendor | 205.0 + 151.1 | 32.3 | 19.3 | 17.7 | ~425 | **37.5%** |
+| 4108, 512 | gems   | 2×1785.0 | 106.1 | (融合) | ~11 | ~3690 | 0.4% |
+| 4108, 512 | vendor | 1089.2 + 750.9 | 113.3 | 80.9 | 38.6 | ~2073 | 1.4% |
+| 16384, 512 | gems   | 2×3690.6 | 408.3 | (融合) | ~17 | ~7800 | 0.2% |
+| 16384, 512 | vendor | 3055.6 + 2253.0 | 412.3 | 282.2 | 96.6 | ~6100 | 0.3% |
 
-## 4. 结论与建议
+结论:
 
-1. bf16 生产 shape 全面未达标(<0.9),最差为中档 M(4108/4435)× inter=512 组合。
-2. 优先排查 `_is_qwen_tp2_moe_shape` / `_apply_metax_measured_config` 在 M≈4k 档选择
-   pair-kernel 路径的依据:profiling 显示该路径比单 kernel 慢约 30–40%,建议在这两个
-   shape 上强制单 `fused_moe_kernel` 并重新调 BLOCK_M/BLOCK_N(num_warps/stages),
-   或修 pair kernel 的负载划分。可复现命令:
-   `python tools/profile_fused_moe_metax.py --index 6 --dtype bf16`
-3. 大 M 档(13422/16384)与厂商差距 15–25%,方向是 GEMM tile/stage 调优
-   (`tools/tune_fused_moe_metax.py`),以及参考厂商 gemm2 的 router-权重融合 epilogue,
-   目前 FlagGems 侧单独的 `_qwen_moe_sum_kernel` 已和厂商持平,收益空间有限。
-4. 数据复现:20 条用例的完整记录可用第 1 节的 `--record json` 命令重新生成
-   (输出文件在 .gitignore 中,未入库);profiling 原始日志同样用第 1 节命令复现。
+1. **除小 M 档的 vendor 外,两侧设备空闲均 <3%**,launch 开销与 kernel 间气泡可忽略,
+   差距几乎 100% 来自 GEMM kernel 本体的执行效率。
+2. 小 M 档(1036)vendor 有 37.5% 空闲(kernel 小、发射密集,host-bound),gems 因
+   kernel 数少反而空闲低;这解释了为何该档 do_bench 差距(0.83)小于 GEMM 本体差距。
+3. moe_sum 两侧完全一致(408 vs 412 @16384);gems 已把 silu 融合进 GEMM,而 vendor
+   单独付 80–282 us 的 silu kernel——但即便如此 gems 仍慢,说明 GEMM 本体差距更大。
+
+## 5. mcProfiler 硬件计数器分析(GEMM kernel 对比)
+
+对最差 shape(idx7)与大 M 档(idx9)的 GEMM kernel 采集计数器。**两侧 MMA 指令数
+完全相同**(idx7 均 ~296M,idx9 均 902M),即数学工作量一致,差距全部来自数据搬运
+与流水线:
+
+| 指标 | idx7 gems | idx7 vendor | idx9 gems | idx9 vendor |
+|---|---:|---:|---:|---:|
+| Compute busy duty | 66.7% | **85.4%** | 70.6% | **81.1%** |
+| 有效带宽 (GB/s,峰值 1843) | 651 | 729 | 482 | 592 |
+| MTE(搬运)指令数 (M) | 1560 | 1163 | 2652 | 2111 |
+| BSM(共享内存)指令数 (M) | 202.6 | 76.8(**2.6×差**) | 506.5 | 229.8(**2.2×差**) |
+| wsm_stall(共享内存停顿,Mcycles) | 531 | 59(**9×**) | 2047 | 170(**12×**) |
+| vls_pipeline_stall (Mcycles) | 894 | 428(2.1×) | 2797 | 1488(1.9×) |
+| 全局内存读 (GB) | 23.9 | 16.6(**+44%**) | 32.4 | 30.2 |
+| VL1 命中率 | 87.7% | 88.7% | 90.2% | 88.6% |
+| L2C 命中率 | 44.3% | 48.0% | 67.9% | 69.6% |
+
+结论:
+
+1. **瓶颈是共享内存子系统**:gems Triton kernel 的共享内存指令数是厂商的 2.2–2.6 倍,
+   wsm_stall 高达 9–12 倍,直接导致 compute duty 低 10–19 个百分点。这通常对应
+   Triton 侧额外的 smem round-trip(layout 转换 / 多余的 local_alloc-local_load)。
+2. idx7 上 gems 全局内存读多 44%(23.9 vs 16.6 GB),权重/激活的 L2 复用更差
+   (L2 命中 44.3% vs 48.0%),tile 调度(swizzle/grouped 遍历顺序)有改进空间。
+3. 两侧都不是带宽受限(35–40% 峰值带宽),是**流水线停顿受限**;Roofline 上
+   算术强度足够高(case_I 800+),提升空间在 compute duty 而非带宽。
+
+## 6. 结论与建议
+
+1. bf16 生产 shape 全面未达标(<0.9),最差为中档 M(4108/4435)× inter=512。
+2. **首要优化方向是 Triton GEMM 的共享内存流水线**(第 5 节):减少 smem 指令与
+   wsm_stall —— 检查 `fused_moe_kernel` 生成代码中的 `ttg.convert_layout` /
+   `ttg.local_alloc` 往返,调整 num_stages 双缓冲,参考厂商 mctlass 的
+   MacaMoeMmaMultistage 结构。可复现:
+   `mcProfiler perf_exec --cmdline "python tools/run_moe_shape_once.py --index 7 --impl gems" --kernelname fused_moe_kernel`
+3. idx1/idx2(inter=128、M≈4k)的 pair-kernel 双 kernel 路径为负收益,建议在该区间
+   退回单 kernel 并重新调 BLOCK_M/N;这与第 5 节的 smem 问题是两个独立问题。
+4. idx7 的 L2 复用差距(+44% 全局读)可通过 tile swizzle / grouped launch 顺序优化。
+5. 大 M 档(13422/16384)差距 15–25%,随 compute duty 提升(66.7→85.4%)有望自然
+   收敛;moe_sum/align 等辅助 kernel 已与厂商持平,无优化价值。
+6. 数据复现:benchmark 用第 1 节命令;mcTracer trace 与 mcProfiler 报告(Roofline/
+   停顿/访存流向 PNG+txt)可用第 1 节命令重新生成(输出在 /tmp,未入库)。
