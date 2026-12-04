@@ -481,6 +481,14 @@ def _apply_metax_measured_config(
             num_warps=num_warps,
             num_stages=num_stages,
         )
+    # Round-2 sweeps (2026-12, seed-fixed, cross-process confirmed):
+    # deeper M-grouping helps the large I=128 chunks; handing the silu back
+    # to a standalone kernel helps the 8K-16K I=512 chunks (but not 16K+).
+    if dtype == "bf16" and E == 256 and topk == 8:
+        if (N, K) in ((256, 2048), (2048, 128)) and (M == 4108 or M >= 8192):
+            config["GROUP_SIZE_M"] = 4
+        if (N, K) == (1024, 2048) and 8192 <= M <= 16383:
+            config["UNFUSE_SILU"] = True
     return config
 
 
