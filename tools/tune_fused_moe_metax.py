@@ -267,6 +267,7 @@ def main():
             for name in names:
                 adhoc[name][key] = value
         candidates.append(("adhoc", adhoc))
+        candidates.append(("adhoc_no_defer", adhoc))
     if args.list:
         for name, _ in candidates:
             print(name)
@@ -330,7 +331,7 @@ def main():
 
         impl.try_get_optimal_moe_config = tuned
         try:
-            if name == "no_defer_router_weight":
+            if name in ("no_defer_router_weight", "adhoc_no_defer"):
                 impl._should_defer_router_weight = lambda *args, **kwargs: False
             else:
                 impl._should_defer_router_weight = original_defer_router_weight

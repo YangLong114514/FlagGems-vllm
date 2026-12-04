@@ -447,10 +447,12 @@ def _apply_metax_measured_config(
                     selection = (64, 64, 64, 4, 2)
                 elif (N, K) in ((256, 2048), (2048, 128)):
                     if M == 4435:
+                        # Measured 2026-12 on C550: 8 warps / 4 stages beats the
+                        # 4-warp pair settings for both stages of this chunk.
                         if (N, K) == (256, 2048):
-                            selection = (128, 64, 64, 4, 2)
+                            selection = (128, 64, 64, 8, 4)
                         else:
-                            selection = (128, 256, 32, 8, 2)
+                            selection = (128, 256, 32, 8, 4)
                     elif M == 4108:
                         if (N, K) == (256, 2048):
                             selection = (128, 64, 64, 4, 2)
@@ -460,9 +462,9 @@ def _apply_metax_measured_config(
                         selection = (64, 64, 64, 4, 2)
                 elif 4097 <= M <= 8191:
                     # Measured 2026-12 on C550: the 4K-token I=512 chunks run
-                    # fastest with a wide 128x128x64 tile, 4 warps, 2 stages,
+                    # fastest with a wide 128x128x64 tile, 8 warps, 4 stages,
                     # and the silu handed back to a standalone kernel.
-                    selection = (128, 128, 64, 4, 2)
+                    selection = (128, 128, 64, 8, 4)
                     if (N, K) == (1024, 2048):
                         config["UNFUSE_SILU"] = True
             elif (N, K) in ((8192, 4096), (4096, 4096)):
@@ -1977,6 +1979,7 @@ def fused_moe_kernel(
     OUT_TOP_K: tl.constexpr,
     FUSE_SILU: tl.constexpr,
     WARP_SPECIALIZE: tl.constexpr = False,
+    B_TRANS_LOAD: tl.constexpr = False,
 ):
     """Fused MoE kernel: token × expert GEMM with quantization support and optional SiLU fusion."""
     # Map pid to C block (grouped ordering for L2 reuse)
@@ -2278,6 +2281,14 @@ def fused_moe_kernel(
             + off_experts * stride_be
             + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
         )
+        # Physical [N, K] order load (K contiguous): one coalesced row per
+        # output feature, transposed in-register before the dot.
+        if B_TRANS_LOAD:
+            b_t_ptrs = (
+                b_ptr
+                + off_experts * stride_be
+                + (offs_bn[:, None] * stride_bn + offs_k[None, :] * stride_bk)
+            )
 
         if use_int8_w8a16:
             b_scale_ptrs = (
@@ -2322,7 +2333,10 @@ def fused_moe_kernel(
             # Eliminate masking overhead when K is perfectly aligned with BLOCK_SIZE_K.
             if K_DIVISIBLE_BY_BLOCK_K:
                 a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
-                b = tl.load(b_ptrs)
+                if B_TRANS_LOAD:
+                    b = tl.trans(tl.load(b_t_ptrs))
+                else:
+                    b = tl.load(b_ptrs)
             else:
                 k_remaining = K - k * BLOCK_SIZE_K
                 a = tl.load(
@@ -2330,7 +2344,14 @@ def fused_moe_kernel(
                     mask=token_mask[:, None] & (offs_k[None, :] < k_remaining),
                     other=0.0,
                 )
-                b = tl.load(b_ptrs, mask=offs_k[:, None] < k_remaining, other=0.0)
+                if B_TRANS_LOAD:
+                    b = tl.trans(
+                        tl.load(
+                            b_t_ptrs, mask=offs_k[None, :] < k_remaining, other=0.0
+                        )
+                    )
+                else:
+                    b = tl.load(b_ptrs, mask=offs_k[:, None] < k_remaining, other=0.0)
 
             if use_int8_w8a16:
                 accumulator = tl.dot(a, b.to(compute_type), acc=accumulator)
@@ -2377,7 +2398,10 @@ def fused_moe_kernel(
                 else:
                     accumulator += tl.dot(a, b)
             a_ptrs += BLOCK_SIZE_K * stride_ak
-            b_ptrs += BLOCK_SIZE_K * stride_bk
+            if B_TRANS_LOAD:
+                b_t_ptrs += BLOCK_SIZE_K * stride_bk
+            else:
+                b_ptrs += BLOCK_SIZE_K * stride_bk
 
         if SWAP_AB:
             accumulator = tl.trans(accumulator_nm)
