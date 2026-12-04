@@ -234,8 +234,39 @@ def main():
         default=None,
         help="Fix the RNG seed so every run sees identical routing inputs.",
     )
+    parser.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=None,
+        metavar="[STAGE.]KEY=VALUE",
+        help=(
+            "Ad-hoc override, e.g. --set BLOCK_SIZE_K=32 --set gemm1.num_stages=3. "
+            "Without a stage prefix the key applies to every tuned stage. "
+            "Repeatable; combines with --candidate current."
+        ),
+    )
     args = parser.parse_args()
     candidates = _candidates(args.stage)
+    if args.overrides:
+        adhoc = {"gemm1": {}, "gemm2": {}}
+        for item in args.overrides:
+            lhs, _, value = item.partition("=")
+            if not value:
+                raise ValueError(f"bad --set item: {item!r}")
+            stage, _, key = lhs.rpartition(".")
+            stage = stage or args.stage
+            try:
+                value = int(value)
+            except ValueError:
+                try:
+                    value = float(value)
+                except ValueError:
+                    value = {"true": True, "false": False}.get(value.lower(), value)
+            names = ("gemm1", "gemm2") if stage == "both" else (stage,)
+            for name in names:
+                adhoc[name][key] = value
+        candidates.append(("adhoc", adhoc))
     if args.list:
         for name, _ in candidates:
             print(name)

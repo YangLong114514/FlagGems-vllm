@@ -164,3 +164,85 @@ python tools/profile_fused_moe_metax.py --index 7 --dtype bf16 --dump-ir /tmp/me
 - 结果表每行标明 shape、dtype、提交、候选、同轮厂商耗时、GEMM1/SiLU/GEMM2 分项、完整耗时及加速比。阶段归因和端到端收益都能跨进程复现后，再更新生产分派。
 
 [计数器与时间线报告](./fused_moe_metax_perf_report.md) · [MetaX 实现](./src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py) · [完整算子精度用例](./tests/test_fused_experts_impl.py)
+
+## 第二轮实验结果(2026-12-04 实机,代码基线 `2b4ffe4`)
+
+三个实验全部执行完毕。本轮**无需变更生产分派**:首轮配置在 Triton 源码可达的范围内
+已是最优,剩余差距根因定位到编译器后端(见实验二)。tune 脚本新增 `--set [STAGE.]KEY=VALUE`
+即席覆盖参数。
+
+### 实验一:逐阶段耗时与计数器(idx7 = 4108/512,bf16,seed 42)
+
+mcTracer 稳态分解(us/迭代,多进程复测):
+
+| 阶段 | FlagGems(首轮配置) | 厂商 | 比值 |
+|---|---:|---:|---:|
+| GEMM1(N=1024,K=2048) | 1859.5 | 1111.0 | 1.67× |
+| SiLU(独立 kernel) | 84.2 | 81.7 | 1.03× |
+| GEMM2(N=2048,K=512) | 1336.8 | 762.3 | 1.75× |
+| moe_sum | 105.5 | 112.8 | 0.94× |
+| align/fill | 12.8 | 38.3 | 0.33× |
+| **完整算子** | **3399** | **2106** | 1.61× |
+
+mcProfiler `--per-kernel` 逐发射计数器(gems 与厂商各 4+ 稳态实例取均值;两段 GEMM 按
+MMA 数区分,GEMM1 ≈ 25M、GEMM2 ≈ 12.4M,两侧 MMA 相同):
+
+| 指标 | gems GEMM1 | 厂商 GEMM1 | gems GEMM2 | 厂商 GEMM2 |
+|---|---:|---:|---:|---:|
+| compute busy duty | 53.6% | **75.0%** | 45.8% | **64.1%** |
+| 有效带宽 GB/s | 594 | **984** | 434 | **769** |
+| wsm_stall (M cycles) | 37.8 | **4.0(9.5×)** | 19.5 | **3.0(6.6×)** |
+| vls_pipeline_stall (M) | 19.0 | 17.6 | 29.2 | 21.8 |
+| BSM 指令 (M) | 9.9 | 6.2(1.6×) | 5.7 | 3.1(1.8×) |
+| 全局读 GB | 1.28 | 1.27(持平) | 0.58 | 0.60(持平) |
+| L2 命中率 | 51% | 52% | 53% | 56% |
+
+要点:首轮的「+44% 全局读量」在新配置下**已消失**(两段读量与厂商持平);剩余差距
+集中在 wsm_stall(6.6–9.5×)与 compute duty(低 18–21 个百分点)。
+
+### 实验二:结构变体全部无效,根因 = smem store 路径
+
+TTGIR 确认 K 循环已是标准流水(cp → smem 双缓冲 → local_load 直达 dot_op → dot),
+唯一的 `convert_layout` 在 epilogue(mma→blocked,每 program 一次,非热点)。在此之上
+尝试的 12 个结构变体(seed 42,与同进程 current 交替测量,current 跨 12 进程稳定于
+3.414–3.423 ms):
+
+| 候选 | 完整算子 ms | 结论 |
+|---|---:|---|
+| warp_specialize(两段/仅 gemm2) | 3.416 / 3.412 | 持平 |
+| no_swap / persistent / persistent_group4 | 3.416 / 3.712 / 3.711 | 持平或更差 |
+| num_warps=8 | 3.570 | 更差 |
+| bk32_s3 / bk32_s4(两段) | 12.57 / 9.77 | 显著更差 |
+| gemm2 单独 bk32_s3 / s4 | 5.41 / 5.30 | 显著更差 |
+| bn64_bk32_s4 / bn256_bk32_s2 | 21.8 / 16.5 | 显著更差 |
+| gemm1 bk128_s1 | 4.91 | 更差 |
+| persistent_flatten | OOM(smem 98KB>64KB) | 不可用 |
+
+根因(Workgroup Memory 计数器):两侧 smem load 均 7.9 cycles/条、**bank conflict 均为
+0**;但厂商的 smem **store 计数为 0**(mctlass 用硬件异步拷贝直通 smem,不经过 WG-store
+指令路径),而 Triton 侧每条流水线装载都伴随显式 smem store(7.7 cycles/条)。BSM 指令
+1.6–1.8× 与 wsm_stall 6.6–9.5× 由此而来。**该差距无法从 Triton kernel 源码消除**,需要
+MetaX Triton 后端的异步拷贝 lowering(或改用 mctlass 级 GEMM);建议将此数据提交编译器
+团队。`pipeline=cpasync` 候选在首轮已测为更差,亦指向同一后端能力缺口。
+
+### 实验三:读量已持平,无需处理
+
+新配置下两段 GEMM 全局读量与厂商持平(1.28/1.27、0.58/0.60 GB),距理论单遍下限
+(~1.65 GB/前向,全部专家权重)仅约 13%,L2 命中率相当。无复用顺序收益空间;
+persistent GEMM2 实测更差(3.71 vs 3.42 ms),不再评估。
+
+### 验收与回归
+
+本轮无生产代码变更(仅工具新增 `--set`),首轮配置的精度(20 项)与 10×bf16 + 10×fp16
+回归在首轮已验收;`I=128` pair 形状未触碰。`test_quant_offsets_promote_past_int32`
+平台中止维持既有记录。
+
+### 结论与下一步
+
+1. 4108/512 当前 0.611–0.619×(3.41–3.42 ms,跨进程稳定),距 0.9× 目标差 ~1.0 ms,
+   与 GEMM1+GEMM2 对厂商的合计差距(748+575 us)一致。
+2. Triton 源码级调参空间已穷尽;下一步的二选一:(a) 推动 MetaX Triton 后端支持
+   异步拷贝 smem 装载(消除显式 WG-store);(b) 该 shape 区间改用 mctlass/native GEMM
+   封装。两者的预期收益都以本表 per-stage 计数器为验收基线。
+3. GEMM2 两侧 duty 都显著低于 GEMM1(K=512 短循环,prologue/epilogue 占比高),
+   后端问题解决后 GEMM2 是下一个独立优化点。
