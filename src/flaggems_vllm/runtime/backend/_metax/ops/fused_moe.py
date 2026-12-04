@@ -454,10 +454,14 @@ def _apply_metax_measured_config(
                         else:
                             selection = (128, 256, 32, 8, 4)
                     elif M == 4108:
+                        # Measured 2026-12 on C550 (round 5, from the FlagTree
+                        # PR1471 reference tier table): pair GEMM1 at 8 warps /
+                        # 3 stages and a wide 128x256x32 GEMM2 beat the
+                        # previous 4-warp pair + 128x128x128 split.
                         if (N, K) == (256, 2048):
-                            selection = (128, 64, 64, 4, 2)
+                            selection = (128, 64, 64, 8, 3)
                         else:
-                            selection = (128, 128, 128, 8, 1)
+                            selection = (128, 256, 32, 8, 3)
                     elif 4097 <= M <= 8191:
                         selection = (64, 64, 64, 4, 2)
                 elif 4097 <= M <= 8191:

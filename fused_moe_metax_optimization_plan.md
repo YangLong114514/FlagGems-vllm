@@ -517,3 +517,70 @@ tensor-descriptor 支持)收回。
    增长),流水加深只发生在调度层。
 4. 下一步可选:fp16 的 4K 形状(0.57–0.61×)按本轮方法扫一轮;或推动
    mctlass/native GEMM 封装路线。
+
+## 第五轮：FlagTree PR1471(TLE/CommonIR)评估(2026-12-04 实机,GPU2 独占)
+
+评估环境 `/workspace/FlagGems-vllm/.ci/flagtree-pr1471-venv`(flagtree
+0.7.0+metax.git1add122d,triton 3.6.0,venv 未做任何改动;其中 flaggems_vllm
+为 editable 安装,指向本仓库当前分支)。
+
+### PR 与本算子相关的功能
+
+MetaX CommonIR(tile dialect)与 TLE 显式原语:`tle.gpu.alloc/copy/set_layout`、
+`tle.gpu.metax.async_copy_global_to_local`(硬件异步拷贝)、`gvm_arrive`/
+`barrier_shared`(显式同步)、`iglp`/`sched_bound`(指令调度控制)、autolayout。
+
+### 直接验证结果
+
+1. **现有生产 kernel 在新编译器下性能不变**:idx7 完整算子 2.943 ms(conda
+   Triton 2.942 ms);`tl.make_tensor_descriptor` 依旧 `make_mlir` 失败。
+   PR 不改变 `tl.load` 路径的 codegen,autolayout 对存量 kernel 无影响。
+2. **TLE 异步拷贝首次在 Triton 层可用**:手写双缓冲 MoE GEMM1 数值正确
+   (rel 1.66e-3,与基线一致),TTGIR 生成 `ttg.async_copy_global_to_local`,
+   LLIR 生成 `llvm.mxc.ldg.bsm.v8i16` + `gvm_arrive`。两个关键坑:
+   带 mask 的拷贝被标量化为 i16(需改用钳位行号替代掩码);B 物理 `[N,K]`
+   布局必须给 smem buffer 显式 K 连续 swizzle 布局才能向量化——这正是
+   `B_TRANS_LOAD` 在纯 Triton 里无解的转置问题,TLE 的显式布局可以表达。
+3. **但手写流水性能未达标**:BK=64 双缓冲超出 64KB 共享内存(后端在显式
+   buffer 之外多分配 16KB);BK=32 与 A/B 混合版本(4.6 ms)均远慢于生产
+   kernel(1.58 ms)。手动 barrier 放置与级数轮换需要 `iglp`/`sched_bound`
+   级别的调度调优,属于编译器团队的 kernel 编写工作,不是配置级改动。
+4. **编译器团队的 TLE fused MoE 参考实现**(PR 分支
+   `KernelLLM/FlagTree@commonir-tle-layout-autotune` 的
+   `test/CommonIR/tle/17-fused_moe.py`)在同 venv 下 I=128 4K 档达 0.74×;
+   **在 conda Triton 下数字完全一致**(1.035 vs 1.030 ms)→ 其收益全部来自
+   档位表与流水线结构,与 PR 编译器特性无关。
+
+### 落地:参考档位移植(bf16,4108/128)
+
+移植参考实现的 M∈(3072,4096] 档:gemm1 pair `128×64×64/w8/s3` +
+gemm2 `128×256×32/w8/s3`(替代 pair `w4/s2` + gemm2 `128×128×128/w8/s1`):
+
+| shape | 原配置 | 参考档位 | 决策 |
+|---|---:|---:|---|
+| 4108/128 | 0.627–0.633× | **0.731–0.734×**(4 进程复测) | 落地 |
+| 4435/128 | 0.685×(现 w8/s4) | 0.683–0.693× | 维持(噪声内) |
+| 13422/128 | 0.741× | 0.618× | 维持 |
+| 16384/128 | 0.745× | 0.631× | 维持 |
+| 1036/128 | 0.813× | 0.814× | 维持 |
+| 4108/512(gemm2 换 128×256×32) | 0.719× | 0.625× | 维持 |
+
+分解(4108/128):gemm1 单独换档 0.665×、gemm2 单独换档 0.685×,近似可加。
+
+### 结论
+
+1. PR1471 解决的是**能力**问题——Triton 层首次能表达异步拷贝与显式 smem
+   布局(第四轮确认的两个后端缺口的正面回应);尚未解决**性能**问题——
+   手写流水距自动流水 3–7×,需要编译器团队的调度经验,建议将本实验的
+   微基准(BK=64 smem 超额 16KB、barrier 开销、mask 标量化)反馈给
+   FlagTree 团队。
+2. 本轮实际性能收益来自其参考实现的档位表:`4108/128` 0.63× → **0.73×**。
+3. 精度与全量回归见下节验收;生产变更仅 `_apply_metax_measured_config`
+   的 M==4108 I=128 分支。
+
+### 验收(生产配置落地后,GPU2 独占)
+
+精度 20 项通过。完整 benchmark:bf16 `4108/128 = 0.737×`(上一轮 0.632×),
+其余 bf16 形状与上轮持平(噪声内);fp16 未触碰,`4108/128`、`4435/128`
+本轮观测为 0.684/0.669(上轮 0.570/0.610,配置未变,波动原因未查明,
+倾向于厂商基线侧波动,后续以多轮中位数为准)。
