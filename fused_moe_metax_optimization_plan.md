@@ -61,3 +61,69 @@ done
 - **采集**：`mcTracer` 与 `mcProfiler` 分开运行，分别确认发射顺序和硬件计数器。最终加速比取常规 benchmark 的结果。
 
 [完整实测报告](./fused_moe_metax_perf_report.md) · [完整算子 benchmark](./benchmark/test_fused_moe.py) · [单形状复现入口](./tools/run_moe_shape_once.py) · [IR 导出工具](./tools/profile_fused_moe_metax.py)
+
+## 首轮实验结果(2026-12-04 实机,C550)
+
+按 P0→P2 全部实机执行,工具:`tools/tune_fused_moe_metax.py`(新增 `--seed` 固定路由输入)、
+`tools/profile_fused_moe_metax.py --dump-ir`、mcTracer/mcProfiler。
+
+### 已落地:P0+P1 合并产出新配置,覆盖 `M∈[4097,8191]、I=512`(bf16)
+
+44 个候选全量 sweep(流水线/stages/scenario/GROUP_M/BLOCK tile/SDK 系)中,唯一稳定胜出者:
+
+```
+gemm1/gemm2: BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, GROUP_M=1, warps=4, stages=2
+gemm1: UNFUSE_SILU=True(silu 交还给独立 kernel,与厂商结构一致)
+```
+
+已写入 `_apply_metax_measured_config`(`src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py`),
+只作用于 bf16、E=256、topk=8、I=512、M∈[4097,8191];区间外(如 M=16384)实测该配置
+有害(9.78 vs 7.93 ms),故严格限定区间。
+
+完整 benchmark 前后对比(bf16,SpeedUp = 厂商/FlagGems):
+
+| shape | 改动前 | 改动后 | 变化 |
+|---|---:|---:|---|
+| 4108/512(首要目标) | 0.545(3.876 ms) | **0.611(3.376 ms)** | GEMM 提速 13% |
+| 4435/512(相邻验证) | 0.589(4.195 ms) | **0.635(3.864 ms)** | 提速 8% |
+| 其余 8 个 bf16 shape | — | 变化 <±2% | 无回归 |
+| 10 个 fp16 shape | — | 变化在运行间噪声内 | 无回归(改动仅 bf16 分支) |
+
+精度:`tests/test_fused_moe.py` 20 项通过(`test_quant_offsets_promote_past_int32`
+在本机基线上同样 Aborted,属既有平台问题,与本次改动无关,已排除)。
+
+距 0.9× 目标(≤2.35 ms)仍差 1.03 ms,共享内存停顿(P0 的 wsm_stall 9×)只收敛了一部分,
+需要 kernel 结构级改动(见下文"遗留")。
+
+### P0.2 IR 检查结论
+
+idx7 两次发射的 TTGIR:gemm1 含 4 处 `ttg.local_alloc`/`ttg.local_load` + 1 处
+`ttg.convert_layout`,gemm2 各 2 处;shared 用满 64 KB,regs 206–208、无 spill。
+额外的共享内存往返确实存在,与 mcProfiler 的 BSM 指令 2.6×/wsm_stall 9× 相互印证。
+
+### P0.3 num_stages/流水线对比结论
+
+固定 tile 与 warps 的对比:`single_stage`、pipeline `cpasync/cpasync-mixed`、
+`pipeline_load1`、`scenario_reduceSmemUsage/fullstage/roll` **全部持平或更差**;
+`GROUP_SIZE_M=2/4/8` 无稳定收益。即停顿不是简单调 stages 能解决的。
+
+### P2 结论:pair 路径是正收益,保留
+
+`M=4108/4435、I=128` 上 `no_pair` 明显更差(idx1:0.46× vs 0.64×;idx2:0.48× vs 0.64×)。
+文档原假设( pair 为负收益)不成立,该区间分派维持现状。
+
+### 测量注意事项(重要)
+
+- `current` 配置在同 seed、同输入下跨进程波动可达 3.67–5.43 ms(疑与分配地址/L2 状态
+  有关),而 sdk 系配置与厂商基线跨进程稳定(±0.3%)。**结论只采纳跨进程可复现的差值**,
+  单次 sweep 排名不可信。
+- mcTracer 与 mcProfiler 不可并发(计数器独占,并发会杀掉被测进程)。
+- tune 脚本已加 `--seed`;对比实验建议固定 seed 且每个候选跨进程复测。
+
+### 遗留(下一轮)
+
+1. wsm_stall 仍 9×:需 kernel 结构改动(消除 K 循环中的 layout 往返/调整 smem 流水),
+   而非配置调参;可从 TTGIR 的 4 处 local_alloc 入手。
+2. idx7 全局读仍多 44%,tile swizzle 未本轮验证(GROUP_SIZE_M 无收益,考虑 L2-aware
+   swizzle 或 persistent 调度)。
+3. `test_quant_offsets_promote_past_int32` 在 C550 基线 Aborted,需单独排查。

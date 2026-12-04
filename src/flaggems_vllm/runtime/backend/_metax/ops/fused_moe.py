@@ -458,14 +458,13 @@ def _apply_metax_measured_config(
                             selection = (128, 128, 128, 8, 1)
                     elif 4097 <= M <= 8191:
                         selection = (64, 64, 64, 4, 2)
-                elif M == 4108:
-                    selection = (
-                        128,
-                        config["BLOCK_SIZE_N"],
-                        config["BLOCK_SIZE_K"],
-                        config["num_warps"],
-                        config["num_stages"],
-                    )
+                elif 4097 <= M <= 8191:
+                    # Measured 2026-12 on C550: the 4K-token I=512 chunks run
+                    # fastest with a wide 128x128x64 tile, 4 warps, 2 stages,
+                    # and the silu handed back to a standalone kernel.
+                    selection = (128, 128, 64, 4, 2)
+                    if (N, K) == (1024, 2048):
+                        config["UNFUSE_SILU"] = True
             elif (N, K) in ((8192, 4096), (4096, 4096)):
                 if M == 1:
                     selection = (32, 64, 64, 4, 1)

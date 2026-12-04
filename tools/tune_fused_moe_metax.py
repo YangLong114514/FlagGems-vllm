@@ -228,6 +228,12 @@ def main():
     parser.add_argument("--print-config", action="store_true")
     parser.add_argument("--debug-numerics", action="store_true")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Fix the RNG seed so every run sees identical routing inputs.",
+    )
     args = parser.parse_args()
     candidates = _candidates(args.stage)
     if args.list:
@@ -243,6 +249,8 @@ def main():
 
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
     shape = moe_bench._SHAPES[args.index]
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
     inputs = next(moe_bench._input_fn(shape, dtype, flaggems_vllm.device))
     baseline = moe_bench.production_moe_op("metax")
     reference = baseline(*inputs).clone()
