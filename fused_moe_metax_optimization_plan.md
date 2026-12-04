@@ -2,7 +2,9 @@
 
 基于 `feat/fused-moe-metax-opt` 分支 `a0ec0e3` 的[实测性能报告](./fused_moe_metax_perf_report.md)。分析对象为 BF16 `fused_experts_impl`，硬件为沐曦 C550，生产形状固定 `E=256、H=2048、topk=8`。加速比按「vLLM-MetaX 完整算子耗时 ÷ FlagGems-vllm 完整算子耗时」计算。
 
-## 优化目标
+第二轮从提交 `2b4ffe4` 的实机结果起步，见[第二轮优化建议](#第二轮优化建议)。
+
+## 首轮优化目标
 
 第一轮优先处理 `M=4108、I=512`。这是 10 个 BF16 生产形状中最慢的一组，当前加速比为 **0.545×**。以厂商基线 **2.113 ms** 计算，达到 **0.9×** 需要将完整算子从 **3.876 ms** 降到 **约 2.35 ms**，即减少约 **1.53 ms**。
 
@@ -120,10 +122,45 @@ idx7 两次发射的 TTGIR:gemm1 含 4 处 `ttg.local_alloc`/`ttg.local_load` + 
 - mcTracer 与 mcProfiler 不可并发(计数器独占,并发会杀掉被测进程)。
 - tune 脚本已加 `--seed`;对比实验建议固定 seed 且每个候选跨进程复测。
 
-### 遗留(下一轮)
+## 第二轮优化建议
 
-1. wsm_stall 仍 9×:需 kernel 结构改动(消除 K 循环中的 layout 往返/调整 smem 流水),
-   而非配置调参;可从 TTGIR 的 4 处 local_alloc 入手。
-2. idx7 全局读仍多 44%,tile swizzle 未本轮验证(GROUP_SIZE_M 无收益,考虑 L2-aware
-   swizzle 或 persistent 调度)。
-3. `test_quant_offsets_promote_past_int32` 在 C550 基线 Aborted,需单独排查。
+**先在首轮胜出配置上重新分解耗时，再决定改哪一个 GEMM。** 以 `2b4ffe4` 为代码基线，保留 BF16、`I=512`、`4097 ≤ M ≤ 8191` 的 `128×128×64 / 4 warps / 2 stages` 配置和独立 SiLU。`I=128` 的 pair 路径已经通过 A/B 验证，应作为回归项。首轮对 stages、pipeline 和 `GROUP_SIZE_M` 的扫描已有结果，第二轮优先测试内核结构。
+
+| 角色 | BF16 形状（M/I） | 首轮完整算子 | 第二轮判断依据 |
+|---|---|---|---|
+| 主目标 | 4108/512 | 3.376 ms，0.611× | 按原目标 2.35 ms 仍需节省约 1.03 ms（30%）。以当轮同机厂商耗时除以候选耗时，验证能否达到 0.9× |
+| 相邻验证 | 4435/512 | 3.864 ms，0.635× | 相同改动能否在另一个路由分布上复现收益 |
+| 区间外回归 | 16384/512 | 原配置约 7.8 ms | 首轮胜出配置外推到此形状时曾变慢。保留原分派，与当轮基线复测 |
+
+### 实验一：按真实发射拆开 GEMM1、SiLU 和 GEMM2
+
+1. 用同一份输入分别跑当前 FlagGems 和厂商生产入口，按稳态迭代记录 GEMM1、独立 SiLU、GEMM2、归约及整次前向。通过发射顺序和权重形状识别阶段：GEMM1 为 `[256,1024,2048]`，GEMM2 为 `[256,2048,512]`。拆出 SiLU 后，两段 GEMM 都可能显示 `FUSE_SILU=False`；仅按 kernel 名称或该标志会混淆两段耗时。
+2. 分进程运行 mcTracer 与 mcProfiler。给每段记录每次发射的耗时、MMA/BSM 指令数、`wsm_stall`、compute busy duty、全局读量和 L2 命中率，并保存配置、TTGIR、寄存器数和共享内存用量。计数器按相同数量的稳态发射对齐，同时看 BSM/MMA，避免把累计次数差异当成优化收益。
+3. 原报告的 **9× 共享内存停顿**及 **+44% 全局读量**来自此前的对照，文档尚无首轮改动前后逐阶段计数器表。用本轮实测填上这两项再归因。将 GEMM1 与独立 SiLU 的合计耗时也列出，避免把工作移到另一个 kernel 误判为整算子提速。
+
+固定输入的当前配置和 IR 可分别用以下命令复查。只有调优脚本已有 `--seed`；跨工具严格对照时，应让采集入口加载同一份输入，或在生成路由前显式设相同种子并核对每个专家的路由计数。
+
+~~~bash
+python tools/tune_fused_moe_metax.py --index 7 --dtype bf16 --candidate current --seed 42 --print-config
+python tools/profile_fused_moe_metax.py --index 7 --dtype bf16 --dump-ir /tmp/metax_moe_round2_idx7
+~~~
+
+### 实验二：消除耗时最大阶段的一次共享内存往返
+
+优先检查 GEMM1。首轮 idx7 的 IR 中，GEMM1 有 4 处 `local_alloc/local_load`，GEMM2 有 2 处；静态出现次数不能直接换算为延迟。若实验一显示 GEMM2 的可回收耗时更大，就先处理 GEMM2。
+
+- **定位。** 从目标阶段的 `tl.dot` 向前追踪 A、B 的 load、转置和布局转换，标清哪些操作在 K 循环内重复，哪些只发生在输出阶段。选一处可消除的往返，记录对应的 TTGIR 和机器指令。
+- **对照。** 保持 tile、路由、2 stages、SiLU 位置和另一阶段不变，只调整一个操作数的加载布局，使其直接满足 dot 所需布局，或把循环不变量移出 K 循环。比较转换是否实际消失，以及 BSM/MMA、停顿和阶段耗时是否一起下降。同步检查 64 KB 共享内存约束与寄存器溢出。
+- **取舍。** 若阶段提速而完整 MoE 持平，检查独立 SiLU、中间结果读写和其他阶段的耗时变化。按完整算子收益决定是否保留。若该阶段即使追平厂商也补不齐目标差额，将剩余毫秒数分配给下一阶段。
+
+### 实验三：读量差距仍大时，再试按专家复用权重
+
+固定上一步胜出的布局。先记录每个专家的有效路由数、对齐后行数和实际 tile 数，区分填充带来的工作量与相同权重 tile 的重复读取。随后只改变程序块遍历顺序，尝试让同一专家、同一 N tile 的相邻 M 块复用权重。用全局读取字节数、每条有效路由读量、L2 命中率和完整延迟作对照。首轮普通 `GROUP_SIZE_M=2/4/8` 未获稳定收益；仅在新顺序确实降低读量且还有明显调度开销时，再评估 persistent GEMM2。
+
+### 复测与交付
+
+- 每个候选在相同种子和输入下与 `2b4ffe4` 交替运行，使用多个独立进程报告中位数和波动范围；确认后再换种子检查路由敏感性。用常规 benchmark 计算完整算子加速比，另外保存 profiler 数据用于解释变化。
+- 对候选运行完整算子的精度用例 `test_fused_moe_vs_ref` 和 `test_fused_moe_vs_vllm`，并覆盖两个目标形状。全量回归 10 个 BF16 和 10 个 FP16 生产用例，单列 `I=128` 的 pair 形状及大 M。已有 `test_quant_offsets_promote_past_int32` 平台中止独立记录。
+- 结果表每行标明 shape、dtype、提交、候选、同轮厂商耗时、GEMM1/SiLU/GEMM2 分项、完整耗时及加速比。阶段归因和端到端收益都能跨进程复现后，再更新生产分派。
+
+[计数器与时间线报告](./fused_moe_metax_perf_report.md) · [MetaX 实现](./src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py) · [完整算子精度用例](./tests/test_fused_experts_impl.py)
