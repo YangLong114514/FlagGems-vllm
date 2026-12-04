@@ -2,7 +2,7 @@
 
 基于 `feat/fused-moe-metax-opt` 分支 `a0ec0e3` 的[实测性能报告](./fused_moe_metax_perf_report.md)。分析对象为 BF16 `fused_experts_impl`，硬件为沐曦 C550，生产形状固定 `E=256、H=2048、topk=8`。加速比按「vLLM-MetaX 完整算子耗时 ÷ FlagGems-vllm 完整算子耗时」计算。
 
-第二轮从提交 `2b4ffe4` 的实机结果起步，见[第二轮优化建议](#第二轮优化建议)。
+第二轮从提交 `2b4ffe4` 起步。最新决策基于 `9854c3a` 的实机记录，见[调参收敛后的决策](#调参收敛后的决策)。
 
 ## 首轮优化目标
 
@@ -167,8 +167,7 @@ python tools/profile_fused_moe_metax.py --index 7 --dtype bf16 --dump-ir /tmp/me
 
 ## 第二轮实验结果(2026-12-04 实机,代码基线 `2b4ffe4`)
 
-三个实验全部执行完毕。本轮**无需变更生产分派**:首轮配置在 Triton 源码可达的范围内
-已是最优,剩余差距根因定位到编译器后端(见实验二)。tune 脚本新增 `--set [STAGE.]KEY=VALUE`
+三个实验已执行。对主目标 BF16 `4108/512`，已测候选未取得可复现的进一步收益，保留首轮生产分派。共享内存写入路径是优先核查的后端差异，证据见实验二。tune 脚本新增 `--set [STAGE.]KEY=VALUE`
 即席覆盖参数。
 
 ### 实验一:逐阶段耗时与计数器(idx7 = 4108/512,bf16,seed 42)
@@ -200,7 +199,7 @@ MMA 数区分,GEMM1 ≈ 25M、GEMM2 ≈ 12.4M,两侧 MMA 相同):
 要点:首轮的「+44% 全局读量」在新配置下**已消失**(两段读量与厂商持平);剩余差距
 集中在 wsm_stall(6.6–9.5×)与 compute duty(低 18–21 个百分点)。
 
-### 实验二:结构变体全部无效,根因 = smem store 路径
+### 实验二：已测变体未改善完整延迟，共享内存写入路径差异突出
 
 TTGIR 确认 K 循环已是标准流水(cp → smem 双缓冲 → local_load 直达 dot_op → dot),
 唯一的 `convert_layout` 在 epilogue(mma→blocked,每 program 一次,非热点)。在此之上
@@ -218,34 +217,22 @@ TTGIR 确认 K 循环已是标准流水(cp → smem 双缓冲 → local_load 直
 | gemm1 bk128_s1 | 4.91 | 更差 |
 | persistent_flatten | OOM(smem 98KB>64KB) | 不可用 |
 
-根因(Workgroup Memory 计数器):两侧 smem load 均 7.9 cycles/条、**bank conflict 均为
-0**;但厂商的 smem **store 计数为 0**(mctlass 用硬件异步拷贝直通 smem,不经过 WG-store
-指令路径),而 Triton 侧每条流水线装载都伴随显式 smem store(7.7 cycles/条)。BSM 指令
-1.6–1.8× 与 wsm_stall 6.6–9.5× 由此而来。**该差距无法从 Triton kernel 源码消除**,需要
-MetaX Triton 后端的异步拷贝 lowering(或改用 mctlass 级 GEMM);建议将此数据提交编译器
-团队。`pipeline=cpasync` 候选在首轮已测为更差,亦指向同一后端能力缺口。
+Workgroup Memory 计数器显示，两侧 smem load 均为 7.9 cycles/条，采集到的 bank conflict 均为 0。厂商的 WG-store 计数为 0，Triton 侧则记录到显式 store，平均为 7.7 cycles/条。这与两条实现采用不同的数据搬运指令路径相符。确定厂商实际使用的指令需要核对 ISA 和计数器事件定义；量化显式 store 对总延迟的贡献需要受控 A/B。首轮的 `pipeline=cpasync` 候选实测更慢，单靠开关名称也无法判定生成了哪种指令。
 
-### 实验三:读量已持平,无需处理
+### 实验三：当前主目标的全局读量已接近厂商
 
-新配置下两段 GEMM 全局读量与厂商持平(1.28/1.27、0.58/0.60 GB),距理论单遍下限
-(~1.65 GB/前向,全部专家权重)仅约 13%,L2 命中率相当。无复用顺序收益空间;
-persistent GEMM2 实测更差(3.71 vs 3.42 ms),不再评估。
+新配置下 idx7 两段 GEMM 的全局读量分别为 1.28/1.27、0.58/0.60 GB（FlagGems/厂商），L2 命中率相近。当前证据支持降低 idx7 上 L2 遍历顺序的优先级。已测 persistent GEMM2 完整耗时为 3.71 ms，current 为 3.42 ms。
 
 ### 验收与回归
 
-本轮无生产代码变更(仅工具新增 `--set`),首轮配置的精度(20 项)与 10×bf16 + 10×fp16
-回归在首轮已验收;`I=128` pair 形状未触碰。`test_quant_offsets_promote_past_int32`
+idx7 专项实验沿用首轮生产分派，调优工具新增 `--set`。其他形状随后落地的配置见下节。首轮已通过 20 项精度检查及 10×bf16 + 10×fp16 回归。`I=128` pair 形状未触碰。`test_quant_offsets_promote_past_int32`
 平台中止维持既有记录。
 
 ### 结论与下一步
 
-1. 4108/512 当前 0.611–0.619×(3.41–3.42 ms,跨进程稳定),距 0.9× 目标差 ~1.0 ms,
-   与 GEMM1+GEMM2 对厂商的合计差距(748+575 us)一致。
-2. Triton 源码级调参空间已穷尽;下一步的二选一:(a) 推动 MetaX Triton 后端支持
-   异步拷贝 smem 装载(消除显式 WG-store);(b) 该 shape 区间改用 mctlass/native GEMM
-   封装。两者的预期收益都以本表 per-stage 计数器为验收基线。
-3. GEMM2 两侧 duty 都显著低于 GEMM1(K=512 短循环,prologue/epilogue 占比高),
-   后端问题解决后 GEMM2 是下一个独立优化点。
+1. 分阶段 trace 中，`4108/512` 两段 GEMM 分别落后厂商 748.5 和 574.5 µs，合计 1.323 ms；完整算子差距为 1.293 ms。辅助阶段的差异很小。
+2. 在该 shape 保留首轮配置。后续实验以逐阶段计数器和完整延迟为验收依据，优先验证显式共享内存写入的代价。
+3. GEMM2 的 K=512，比 GEMM1 的 K=2048 短。若消除写入路径差异后 GEMM2 仍偏慢，再检查流水线启动、收尾及路由权重写回各占多少时间。
 
 ## 其余 shape 推广(2026-12-04 实机,同日第二轮追加)
 
@@ -280,3 +267,17 @@ persistent GEMM2 实测更差(3.71 vs 3.42 ms),不再评估。
 **测量环境警告**:本机 GPU1 上厂商基线自身会退化 25–30%(4435/512 厂商 2.49→3.20 ms),
 疑似被其他负载占用或降频;正式数字一律以 GPU2 复测为准。并行跑多个 benchmark/调优
 进程也会互相污染(曾把 idx2 测成 2.13 ms,单独复测 1.236 ms),验收测量必须独占设备。
+
+## 调参收敛后的决策
+
+**暂停 C550 上同一批 tile、warps、stages 和调度开关的全量扫描，保留已验证配置。** GPU2 最新完整 BF16 benchmark 为 `4108/512 = 0.606×`、`4435/512 = 0.654×`。其他形状仍有过可复现的小收益，例如 `4108/128` 从 1.238 降到 1.206 ms。不同形状应分别作决策。逐阶段 WG-store 数据来自 `4108/512`，对 `4435/512`、`I=128` 和 FP16 的归因仍需各自验证。
+
+**还有多少值得追？** 用同一次 idx7 trace 的厂商 2.106 ms 和 FlagGems 3.399 ms 估算，达到 0.9× 需降到 2.340 ms，即节省 1.059 ms。若只把 GEMM1 提到厂商速度，其余阶段原样，推算约为 2.651 ms（0.79×）；只追平 GEMM2 约为 2.825 ms（0.75×）。要靠两段 GEMM 达标，约需收回已观测 GEMM 差距的 80%。这是对照预算，不是 native 或编译器改动的实测收益。
+
+| 决策 | 下一项有区分力的实验 | 如何决定是否继续 |
+|---|---|---|
+| **验证编译器归因** | 提取 idx7 两段 GEMM 的最小复现，固定输入、路由、布局、tile、输出语义及工具链版本。交付 TTGIR、两侧 ISA 和逐发射计数器；确认 WG-store、全局到共享内存搬运以及相应 wait/barrier 的实际指令。让后端团队比较原 lowering 与仅改变搬运路径的版本。 | 观察 WG-store、BSM/MMA、`wsm_stall`、阶段时间和完整延迟是否同步下降。厂商的 WG-store 事件计数为零，具体的搬运指令仍需查 ISA。stall cycles 与其他管线可重叠，不能逐周期折算成可回收的毫秒数。若 store 消失但耗时持平，转查同步和流水线尾部。 |
+| **现有 Triton 实现做一次有边界的对照** | 之前独立 GEMM1 微测中通用 Triton 曾快于 MetaX 专用实现；使用首轮已拆出 SiLU 的当前配置，在相同路由、对齐和输出布局下只替换 GEMM1，保留同一个 SiLU 和 GEMM2。同时复测 idx7、idx6 的完整结果。 | 通用 GEMM1 若保留显式 store 且仍能稳定提速，说明即使保持当前后端也有可回收的实现差距；若独立计时优势在完整路径消失，就结束这条实验。此前通用 GEMM2 在 4K 档有共享内存超限记录，因此单阶段替换更适合回答这个问题。 |
+| **立即用已有 native 原型估算集成收益** | [native 分派入口](./src/flaggems_vllm/runtime/backend/_metax/ops/qwen_bf16_moe_native.py) 已支持 `FLAGGEMS_METAX_NATIVE_MOE_MODE=off/gemm1/gemm2/both` 四组对照，底层使用[仓内 mctlass 原型](./src/flaggems_vllm/runtime/backend/_metax/native/qwen_bf16_moe.cu)。用同一路由分别测 idx7、idx6，预热扩展，并用 trace 确认各模式实际命中的 kernel、SiLU 和加权归约位置。 | 验收完整 MoE 延迟和数值精度，包含真实分派、临时缓冲和写回开销。native 同时改变多项实现细节，这个实验估算可交付收益；单独检验 store 的因果贡献仍靠第一项 lowering 对照。 |
+
+实验采用独占 GPU2、固定 seed、对照交替顺序和跨进程复测，额外换 seed 验证路由敏感性；同轮复测厂商基线。对 `4435/512` 补采一次分阶段计数器，再判断是否共享 idx7 的瓶颈。只有超出空操作噪声、可重复并通过完整算子精度与区间外回归的改动才进入生产分派。若上述有限对照均未带来完整算子收益，可冻结本版 Triton 路径，等后端或 native 有具体变更时再复测。
