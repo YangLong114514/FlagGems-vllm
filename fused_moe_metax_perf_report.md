@@ -8,6 +8,9 @@
 - 算子:`flaggems_vllm.fused_experts_impl`(`src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py`)
 - 基线:vLLM-MetaX 生产路径 `FusedMoEFactory` → mctlass `MacaGemmMoe`(`benchmark/test_fused_moe.py::metax_fused_moe_op`)
 
+> 第 1–6 节保留首轮基线与硬件分析。第六轮 TLE 合入后的当前结果见第 7 节,
+> 完整实现和实验决策见 `fused_moe_metax_optimization_plan.md` 第六轮。
+
 ## 1. 测试方法
 
 性能用例为 `benchmark/test_fused_moe.py` 中启用的 10 个生产 shape(Qwen3.6-35B-A3B
@@ -161,3 +164,35 @@ fp16:
    收敛;moe_sum/align 等辅助 kernel 已与厂商持平,无优化价值。
 6. 数据复现:benchmark 用第 1 节命令;mcTracer trace 与 mcProfiler 报告(Roofline/
    停顿/访存流向 PNG+txt)可用第 1 节命令重新生成(输出在 /tmp,未入库)。
+
+## 7. 第六轮当前结果:TLE fast path(PR1471,GPU2)
+
+第六轮在保留普通 Triton 回退的前提下,合入显式异步拷贝、shared-memory 软件流水、
+`iglp/sched_bound` 和 layout tuning。以下为一轮完整 BF16 benchmark,SpeedUp 使用
+同轮 vendor / FlagGems;完整 runner 不固定逐 shape 随机种子。
+
+| M/I | vendor(ms) | FlagGems(ms) | SpeedUp |
+|---|---:|---:|---:|
+| 1036/128 | 0.516864 | 0.663552 | 0.7789 |
+| 4435/128 | 0.825344 | 0.971776 | 0.8493 |
+| 4108/128 | 0.755712 | 0.855808 | 0.8830 |
+| 13422/128 | 1.842688 | 2.141184 | 0.8606 |
+| 16384/128 | 2.136832 | 2.407680 | 0.8875 |
+| 1036/512 | 1.217792 | 1.328256 | 0.9168 |
+| 4435/512 | 2.476544 | 2.686976 | 0.9217 |
+| 4108/512 | 2.093056 | 2.174080 | 0.9627 |
+| 13422/512 | 5.719424 | 5.477120 | **1.0442** |
+| 16384/512 | 6.102528 | 6.279168 | 0.9719 |
+
+- Qwen 平均 SpeedUp:第五轮 **0.7539** → 第六轮 **0.9077**。
+- I=512 五档全部 ≥0.9,13422/512 超过厂商;I=128 仍全部低于 0.9。
+- 固定 seed 42 的 `4108/512`:旧路径 2.934 ms / 0.717×,TLE 多进程为
+  2.182–2.222 ms / 0.945–0.962×;来源实现为 2.190 ms / 0.965×。
+- `1036/128` 固定 seed 下旧路径 0.657 ms、TLE 0.662 ms,基本持平;来源实现
+  0.624 ms,仍存在未定位差距。
+- 在 TLE 上重试前五轮方法后,只有 `13422/128` GEMM1 GROUP8→4 稳定快约
+  0.46%;w8/s4 超 64 KiB shared memory,unfuse 和第五轮 GEMM2 宽 tile 均回退。
+
+验收:PR1471 与默认环境精度各 20 项通过;PR1471 BF16、默认环境 BF16+FP16 完整
+benchmark 均通过。默认环境 BF16 平均 0.7543,回退路径保持原性能水平。当前结论
+不声称所有生产 shape 已达到 0.9,后续重点是 I=128。
