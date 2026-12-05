@@ -458,6 +458,7 @@ def _metax_tle_gemm1(
     MUL_ROUTED_WEIGHT: tl.constexpr,
     top_k: tl.constexpr,
     FILTER_EXPERTS: tl.constexpr,
+    EARLY_B_LOAD: tl.constexpr,
 ):
     BLOCK_N: tl.constexpr = 64
     pid = tl.program_id(axis=0)
@@ -587,6 +588,10 @@ def _metax_tle_gemm1(
         b_next_next_offsets = loop_b_next_offsets + b_step
         next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_next, tl.int1)
         next_b_mask = tl.full((BLOCK_K, BLOCK_N * 2), has_next, tl.int1)
+        early_b: tl.constexpr = BLOCK_M == 64 and EARLY_B_LOAD
+        if early_b:
+            b2 = b_smem.slot(2).load()
+            b3 = b_smem.slot(3).load()
         b_next_ptrs0 = tle.extract_tile(b_next_ptrs, (0, 0), [BLOCK_K, 32])
         b_next_mask0 = tle.extract_tile(next_b_mask, (0, 0), [BLOCK_K, 32])
         tle.gpu.metax.async_copy_global_to_local(
@@ -595,9 +600,10 @@ def _metax_tle_gemm1(
 
         c00 = tl.dot(loop_a0, loop_b0, c00, input_precision="tf32")
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=2)
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
-        tle.gpu.metax.barrier_shared()
-        b2 = b_smem.slot(2).load()
+        if not early_b:
+            tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+            tle.gpu.metax.barrier_shared()
+            b2 = b_smem.slot(2).load()
         if BLOCK_M == 128:
             a2 = a_smem.slot(2).load()
 
@@ -616,11 +622,13 @@ def _metax_tle_gemm1(
         c01 = tl.dot(loop_a0, loop_b1, c01, input_precision="tf32")
         c11 = tl.dot(loop_a1, loop_b1, c11, input_precision="tf32")
         tle.gpu.metax.iglp(config_0=2, config_2=2, config_5=1, config_6=7, config_7=8)
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
-        tle.gpu.metax.barrier_shared()
+        if not early_b:
+            tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+            tle.gpu.metax.barrier_shared()
         if BLOCK_M == 128:
             a3 = a_smem.slot(3).load()
-        b3 = b_smem.slot(3).load()
+        if not early_b:
+            b3 = b_smem.slot(3).load()
 
         if BLOCK_M == 128:
             a_next_ptrs2 = tle.extract_tile(a_next_ptrs, (2, 0), [32, BLOCK_K])
@@ -751,6 +759,7 @@ def _prewarm_large_tensor_layout(
     expert_chunk_size,
     em,
     has_topk_weights,
+    early_b_load=False,
 ):
     device = torch.cuda.current_device()
     a_rows = 128 if gemm_stage == 1 else 1024
@@ -807,6 +816,7 @@ def _prewarm_large_tensor_layout(
             BLOCK_M=block_m,
             BLOCK_K=128,
             top_k=top_k,
+            EARLY_B_LOAD=early_b_load,
             **options,
         )
     else:
@@ -840,6 +850,7 @@ def launch_metax_tle_gemm1(
     pipeline="cpasync",
     layout_tune=True,
     expert_chunk_size=None,
+    early_b_load=False,
 ):
     grid = (
         triton.cdiv(sorted_token_ids.numel(), block_m)
@@ -859,6 +870,7 @@ def launch_metax_tle_gemm1(
             expert_chunk_size,
             sorted_token_ids.numel(),
             topk_weights is not None,
+            early_b_load=early_b_load,
         )
     chunks = (
         ((0, b.size(0)),)
@@ -894,6 +906,7 @@ def launch_metax_tle_gemm1(
             MUL_ROUTED_WEIGHT=mul_routed_weight,
             top_k=top_k,
             FILTER_EXPERTS=expert_chunk_size is not None,
+            EARLY_B_LOAD=early_b_load,
             num_warps=num_warps,
             num_stages=num_stages,
             pipeline=pipeline,
@@ -1393,10 +1406,11 @@ def _apply_metax_tle_config(
             pipeline="cpasync",
             PAIR_GATE_UP_DOT=True,
             METAX_TLE_GEMM1=True,
+            EARLY_B_LOAD=M == 1036,
         )
         config.pop("UNFUSE_SILU", None)
         if (N, K) == (256, 2048) and M == 13422:
-            config["GROUP_SIZE_M"] = 4
+            config["GROUP_SIZE_M"] = 8
     elif (N, K) == (2048, 512):
         if M == 1036:
             config["SWAP_AB"] = True
@@ -3604,6 +3618,7 @@ def invoke_fused_moe_triton_kernel(
             config["num_stages"],
             config.get("pipeline", "cpasync"),
             expert_chunk_size=expert_chunk_size,
+            early_b_load=config.get("EARLY_B_LOAD", False),
         )
         return
 

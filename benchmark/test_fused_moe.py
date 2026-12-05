@@ -197,9 +197,7 @@ def _build_metax_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
         init_workspace_manager(torch.device("cuda"))
         _CACHE["workspace_ready"] = True
     ctx = VllmConfig()
-    previous = torch.get_default_device()
-    torch.set_default_device("cuda")
-    try:
+    with torch.device("cuda"):
         with set_current_vllm_config(ctx):
             runner = FusedMoEFactory(
                 num_experts,
@@ -212,8 +210,6 @@ def _build_metax_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
                 dp_size=1,
                 pcp_size=1,
             )
-    finally:
-        torch.set_default_device(previous)
     _CACHE.update(layer=runner, experts=runner.routed_experts, ctx=ctx)
 
 
@@ -291,10 +287,6 @@ def metax_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
         vllm_metax._out_of_tree()
         _CACHE["metax_registered"] = True
 
-    # Keep subsequent FlagGems allocations on the same device; _build_layer
-    # constructs the vLLM layer under an explicit default device.
-    torch.set_default_device(hidden_states.device)
-
     num_experts = w1.shape[0]
     intermediate_size = w2.shape[2]
     hidden_size = w2.shape[1]
@@ -321,11 +313,12 @@ def metax_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
     experts = _CACHE["experts"]
     weight_key = (w1.data_ptr(), w2.data_ptr(), hidden_states.dtype)
     if weight_key != _CACHE.get("metax_weight_key"):
-        with set_current_vllm_config(_CACHE["ctx"]):
-            experts.w13_weight.data = w1
-            experts.w2_weight.data = w2
-            experts.quant_method.process_weights_after_loading(experts)
-            experts._ensure_moe_quant_config_init()
+        with torch.device(hidden_states.device):
+            with set_current_vllm_config(_CACHE["ctx"]):
+                experts.w13_weight.data = w1
+                experts.w2_weight.data = w2
+                experts.quant_method.process_weights_after_loading(experts)
+                experts._ensure_moe_quant_config_init()
         _CACHE["metax_weight_key"] = weight_key
 
     ctx = _CACHE["ctx"]

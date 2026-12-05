@@ -8,8 +8,9 @@
 - 算子:`flaggems_vllm.fused_experts_impl`(`src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py`)
 - 基线:vLLM-MetaX 生产路径 `FusedMoEFactory` → mctlass `MacaGemmMoe`(`benchmark/test_fused_moe.py::metax_fused_moe_op`)
 
-> 第 1–6 节保留首轮基线与硬件分析。第六轮 TLE 合入后的当前结果见第 7 节,
-> 完整实现和实验决策见 `fused_moe_metax_optimization_plan.md` 第六轮。
+> 第 1–6 节保留首轮基线与硬件分析,第 7 节保留第六轮 TLE 结果;第 8 节为
+> 第七轮撤回额外微调后的当前结果。完整实现和实验决策见
+> `fused_moe_metax_optimization_plan.md` 第六、七轮。
 
 ## 1. 测试方法
 
@@ -165,7 +166,7 @@ fp16:
 6. 数据复现:benchmark 用第 1 节命令;mcTracer trace 与 mcProfiler 报告(Roofline/
    停顿/访存流向 PNG+txt)可用第 1 节命令重新生成(输出在 /tmp,未入库)。
 
-## 7. 第六轮当前结果:TLE fast path(PR1471,GPU2)
+## 7. 第六轮结果:TLE fast path(PR1471,GPU2)
 
 第六轮在保留普通 Triton 回退的前提下,合入显式异步拷贝、shared-memory 软件流水、
 `iglp/sched_bound` 和 layout tuning。以下为一轮完整 BF16 benchmark,SpeedUp 使用
@@ -196,3 +197,61 @@ fp16:
 验收:PR1471 与默认环境精度各 20 项通过;PR1471 BF16、默认环境 BF16+FP16 完整
 benchmark 均通过。默认环境 BF16 平均 0.7543,回退路径保持原性能水平。当前结论
 不声称所有生产 shape 已达到 0.9,后续重点是 I=128。
+
+## 8. 第七轮当前结果:恢复来源 TLE 配置(PR1471,GPU2,2026-12-05)
+
+第七轮撤回第六轮唯一额外保留的 `13422/128` GEMM1 GROUP4,恢复来源实现的 GROUP8;
+必要的普通编译器/FP16 回退和 GEMM block-M 对齐逻辑不变。后续重新设计 BM64 GEMM1
+流水,保留提前读取 B2/B3、删除两次 shared-memory barrier 的方案;64×32 dot 和不安全
+的 next-K 等待合并均已回退。
+
+下表为修复 MetaX DeviceContext 泄漏后的完整 BF16 benchmark,vendor 与 FlagGems
+均在无残留 DeviceContext 的相同口径下计时:
+
+| M/I | vendor(ms) | FlagGems(ms) | SpeedUp |
+|---|---:|---:|---:|
+| 1036/128 | 0.427264 | 0.462336 | **0.9241** |
+| 4435/128 | 0.818944 | 0.977152 | 0.8381 |
+| 4108/128 | 0.758272 | 0.858880 | 0.8829 |
+| 13422/128 | 1.824640 | 2.177280 | 0.8380 |
+| 16384/128 | 2.137472 | 2.396928 | 0.8918 |
+| 1036/512 | 1.218304 | 1.330560 | 0.9156 |
+| 4435/512 | 2.558464 | 2.712576 | 0.9432 |
+| 4108/512 | 2.091264 | 2.175744 | 0.9612 |
+| 13422/512 | 5.766528 | 5.499392 | **1.0486** |
+| 16384/512 | 6.096384 | 6.291456 | 0.9690 |
+
+- Qwen 10-shape 平均 SpeedUp **0.9212**;修复前受污染口径为 0.9067。该差异同时包含
+  测试口径修正,不能全部归为 kernel 收益。
+- `1036/128` 的 FlagGems 延迟由污染口径的 0.656896 ms 修正为 **0.462336 ms**,
+  SpeedUp 由 0.7763 修正为 **0.9241**,与固定输入受控实验一致。
+- seed 42 的 `1036/128` 在标准 1000 ms warmup 下做 7 轮同进程交错测量,完整算子
+  **0.541568→0.462080 ms**,快 **14.7%**;输出与原路径逐位一致。
+- 优化后 mcTracer 的 GEMM1/GEMM2 为 **260.160/151.002 us**,来源基线为
+  **338.202/151.219 us**,vendor 为 **208.499/151.539 us**。GEMM1 快 23.1%,
+  与 vendor 的 GEMM1 差距由约 130 us 缩小到约 52 us。
+- `1036/512` 的 7 轮交错中位数 **1.325568→1.324416 ms**,约快 0.09%。
+- TLE GEMM2 小 shape 扩展、BK64、8 warps、只读 smem load、另选 layout、禁用 BM64
+  `iglp` 和 64×32 dot 均未获收益或明显更差。继续合并 next-K 等待会产生错误结果,
+  已立即回退。详细数据见优化文档第七轮。
+- 验收:PR1471 环境精度 **20 passed,1 deselected**,完整 BF16 benchmark
+  **1 passed**。虚拟环境未修改。
+- 本轮 mcProfiler 的 kernel 过滤未命中 TLE GEMM1,误采初始化 kernel,相关计数器未采用;
+  第七轮硬件定位依据为 mcTracer 和固定输入的完整算子交错测量。
+
+### DeviceContext 根因与 benchmark 修复
+
+根因是标准 runner 先执行 vendor,而 `metax_fused_moe_op` 调用
+`torch.set_default_device(hidden_states.device)` 后未退出 DeviceContext。该全局模式给
+后续 FlagGems 调用增加 host 开销。仅设置 CUDA default device,就会使原/优化路径由
+**0.541696/0.462592 ms** 变为 **0.626048/0.620672 ms**;设置为 None 后立即恢复。
+
+修复仅涉及 MetaX 测试适配代码,未修改 `benchmark/base.py` 公共计时逻辑:删除 MetaX
+入口的全局 default-device 设置,并将 layer 构建及权重处理改为局部
+`with torch.device(...)`。正式 vendor `apply` 和 FlagGems 均在无残留 DeviceContext 下
+计时,避免只让一侧承担上下文 host 开销。
+
+真实 vendor 调用后的受控复测为原路径 **0.541696 ms**、优化路径 **0.462336 ms**,
+与调用前的 **0.541440/0.462336 ms** 一致,默认设备保持 CPU,确认泄漏已消除。
+修复后的完整结果见本节上表;原始数据为 `/tmp/moe_context_fix/bench_bf16.json`。
+最终验收为完整 BF16 benchmark **1 passed**、精度 **20 passed,1 deselected**。

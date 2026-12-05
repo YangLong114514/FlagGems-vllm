@@ -587,6 +587,9 @@ gemm2 `128×256×32/w8/s3`(替代 pair `w4/s2` + gemm2 `128×128×128/w8/s1`):
 
 ## 第六轮：TLE 手写流水合入与旧优化方法复测(2026-12-04 实机,GPU2 独占)
 
+> 本节保留第六轮历史决策。第七轮已按要求撤回本节唯一保留的 `13422/128` GROUP4
+> 微调,恢复来源实现的 GROUP8;当前代码与后续实验见第七轮。
+
 代码基线为 `f45b361`。TLE 实现来自 `/workspace/FlagGems-vllm` 的
 `643a1cc` + `fused_moe_metax_optimization_20261204.patch`(SHA-256
 `07934109ce94dc10c6805fb54fd1532d0b2e8b7cf4e21c3d129a7a1f4aa12cc0`)。
@@ -664,3 +667,138 @@ shared-memory 需求从 64 KiB 推至 96 KiB。
 3. 最终代码只改 `fused_moe.py`,未跟踪 benchmark 输出、日志和用户工具。
 4. 当前仍非全 shape 达标:I=128 是后续重点,尤其 `1036/128` 需用同进程、同输入的
    逐 GEMM kernel 对比定位与来源实现的差距。第六轮未重新采集 mcProfiler。
+
+## 第七轮：回到来源 TLE 基线并验证新优化方向(2026-12-05 实机,GPU2)
+
+本轮按要求撤回我们在来源实现上额外保留的调参。第六轮唯一落地的
+`13422/128` TLE GEMM1 `GROUP_SIZE_M=4` 已恢复为来源值 **8**。普通编译器回退、
+FP16、persistent/direct-sum 和两段 GEMM block-M 不匹配时重新对齐属于整合所需逻辑,
+不属于性能调参,继续保留。后续内核实验中,64×32 dot 和继续合并 next-K 等待均被否决;
+BM64 提前读取 B2/B3、减少两次 barrier 的方案通过验证并保留。
+
+### 固定 seed 定位与 layout 核查
+
+`1036/128`、seed 42 的 mcTracer 稳态结果(每次 20 个迭代,时间单位为 us)如下:
+
+| 实现 | GEMM1 | GEMM2 | 激活 | sum | 结论 |
+|---|---:|---:|---:|---:|---|
+| 来源 TLE 基线 | 338.202 | 151.219 | 已融合 | 28.595 | GEMM1 是主瓶颈 |
+| 第七轮 BM64 流水 | 260.160 | 151.002 | 已融合 | 28.685 | GEMM1 快 23.1% |
+| mctlassEx vendor | 208.499 | 151.539 | 24.320 | 37.722 | 两段 GEMM 中差距集中在 GEMM1 |
+
+来源 TLE GEMM1 比 vendor 对应 GEMM 慢约 130 us;第七轮将差距缩小到约 52 us,
+GEMM2 基本持平。融合激活和较快的 sum 只能抵消一部分差距,优化重点是 GEMM1 本体。
+
+CommonIR layout autotune 在该 shape 生成 40 个候选。固定同一输入,强制切换独立
+kernel 调优中最快的 4 个候选,并做 7 轮完整算子交错测量:
+
+| layout 独立测量(us) | 完整算子 7 轮中位数(ms) | 决策 |
+|---:|---:|---|
+| 341.760(默认选中) | 0.542720 | 保留 |
+| 341.888 | 0.542208 | 仅快 0.09%,属于噪声 |
+| 349.952 | 0.550912 | 更差 |
+| 350.464 | 0.551168 | 更差 |
+
+默认选择已经处于最佳档,不能通过固定另一个现成 layout 获得实质收益。
+
+### 新候选 keep/revert 记录
+
+除 layout 使用上述交错测量外,首轮候选使用仓库 tune 工具,同进程、同输入、
+seed 42;每个候选都做数值检查。
+
+| shape | 唯一主要变化 | 基线(ms) | 候选(ms) | 决策 |
+|---|---|---:|---:|---|
+| 1036/128 | GEMM2 改为 128×128×128 TLE,并重新对齐 | 0.618739 | 0.836221 | 回退,慢 35.1% |
+| 1036/128 | TLE GEMM1 BK 128→64 | 0.629145 | 0.629266 | 持平 |
+| 1036/128 | TLE GEMM1 w4→w8,BK=128 | 0.621387 | 所有候选需 80 KiB smem | 不可编译 |
+| 1036/128 | TLE GEMM1 w8,BK=64 | 0.607223 | 1.191394 | 回退,慢约 96% |
+| 1036/128 | shared-memory slot 改为只读 load | 0.607–0.630(历史进程范围) | 0.623243 | 无稳定收益,回退 |
+| 1036/128 | BM64 禁用手写 `iglp` | 0.542720(9 轮中位数) | 0.555520 | 回退,慢 2.36% |
+| 1036/128 | 32×32 dot 改为 64×32 dot | 0.541952(9 轮中位数) | 0.584704 | 回退,慢 7.9% |
+| 1036/128 | 提前读 B2/B3,删除前两次 barrier | 0.541568(7 轮长 warmup 中位数) | **0.462080** | **保留,快 14.7%** |
+| 1036/128 | 再把 next-K 两次等待合为一次 | 0.462336 | 0.438272 | rel_l2=0.709,立即回退 |
+
+`iglp` 和 64×32 dot 对照分别执行了 9 轮完整算子交错测量;原调度优于禁用版本,
+64×32 的独立 GEMM1 最优 layout 也由约 341.5 us 增至 384.5 us,vendor 的 warp tile
+不能直接照搬到当前流水。只读 load 数值正确,但只落在原实现波动范围内,不保留。
+
+最终保留项只在 Qwen `M=1036` 的两条 BM64 GEMM1 路径启用。每个 K tile 在发起下一轮
+拷贝前把当前 B2/B3 读入寄存器,删除这两次读取前的 `gvm_arrive+barrier_shared`;后续
+next-K 同步保持不变。输出与原路径逐位一致。`1036/512` 的 7 轮交错中位数为
+1.325568→1.324416 ms,约快 0.09%,无回退。继续删除第三次等待虽然更快,但结果错误,
+不属于有效优化。
+
+本轮 mcProfiler 使用 `--kernelname _metax_tle_gemm1` 时,生成的 `mcProfiler.json`
+中 `kernelnames=[]`,实际采到的是输入初始化 kernel;这些计数器已全部弃用,不能用于
+判断 TLE GEMM1。mcTracer 时间线和完整算子测量不受该问题影响。
+
+### 最终回归与当前结果
+
+PR1471 venv 保持只读,测试命令为:
+
+```bash
+CUDA_VISIBLE_DEVICES=2 PYTHONPATH=src:. FLAGGEMS_METAX_NATIVE_MOE_MODE=off \
+  python -m pytest -q tests/test_fused_moe.py -k "not quant_offsets_promote_past_int32"
+# 20 passed, 1 deselected
+
+CUDA_VISIBLE_DEVICES=2 PYTHONPATH=src:. FLAGGEMS_METAX_NATIVE_MOE_MODE=off \
+  python -m pytest -q benchmark/test_fused_moe.py --dtypes bfloat16 \
+  --record json --output /tmp/moe_context_fix/bench_bf16.json
+# 1 passed
+```
+
+下表使用修复 DeviceContext 泄漏后的 runner,vendor 和 FlagGems 均在无残留
+DeviceContext 的相同环境下计时:
+
+| M/I | vendor(ms) | 当前 FlagGems(ms) | SpeedUp |
+|---|---:|---:|---:|
+| 1036/128 | 0.427264 | 0.462336 | **0.9241** |
+| 4435/128 | 0.818944 | 0.977152 | 0.8381 |
+| 4108/128 | 0.758272 | 0.858880 | 0.8829 |
+| 13422/128 | 1.824640 | 2.177280 | 0.8380 |
+| 16384/128 | 2.137472 | 2.396928 | 0.8918 |
+| 1036/512 | 1.218304 | 1.330560 | 0.9156 |
+| 4435/512 | 2.558464 | 2.712576 | 0.9432 |
+| 4108/512 | 2.091264 | 2.175744 | 0.9612 |
+| 13422/512 | 5.766528 | 5.499392 | **1.0486** |
+| 16384/512 | 6.096384 | 6.291456 | 0.9690 |
+
+Qwen 10-shape 平均 **0.9212**,修复前受污染口径为 0.9067;两者差异包含测试口径修正,
+不能全部归为 kernel 收益。`1036/128` 的 FlagGems 延迟为 0.462336 ms,与同进程受控
+结果一致;SpeedUp 由污染口径的 0.7763 修正为 0.9241。BM64 GEMM1 的独立 kernel 收益
+仍由长 warmup 交错测量和 mcTracer 证明:338.202 us 降至 260.160 us。其余 shape 的
+来源 TLE 配置保持不变。
+
+### 标准 runner 与固定 seed 结果矛盾的根因
+
+后续受控实验确认,差异不是 `do_bench` 参数、输入是否被 vendor 修改或持续运行导致的
+降频,而是 MetaX vendor 入口泄漏了 PyTorch 全局设备模式:
+
+- `benchmark/base.py` 对每个 shape 先测 vendor,再测 FlagGems。
+- `benchmark/test_fused_moe.py::metax_fused_moe_op` 调用
+  `torch.set_default_device(hidden_states.device)` 后没有退出该 DeviceContext。
+- `_build_metax_layer` 的 `finally` 用 `set_default_device(previous)` 恢复到 CPU 也不等价于
+  退出模式;只有 `torch.set_default_device(None)` 或正确嵌套的 `with torch.device(...)`
+  才能恢复原执行方式。
+
+同一输入、同一进程中,不运行 vendor,只切换设备模式即可完全复现并恢复:
+
+| 状态 | 原 BM64 路径(ms) | 优化 BM64 路径(ms) |
+|---|---:|---:|
+| 初始,无 DeviceContext | 0.541696 | 0.462592 |
+| `set_default_device("cuda")` | 0.626048 | 0.620672 |
+| `set_default_device(None)` | 0.541952 | 0.462592 |
+
+DeviceContext 给后续 torch 调用增加 host 开销,掩盖了 78 us 的 GEMM1 收益。一次 vendor
+调用即可触发,不需要完整跑完 vendor benchmark;输入 tensor 的 version 均未变化。
+
+修复仅修改 MetaX 测试适配代码,不改 `benchmark/base.py` 公共计时逻辑:删除 MetaX 入口的
+全局 default-device 设置,将 `_build_metax_layer` 的 layer 构建和权重处理放入局部
+`with torch.device(...)`;正式 vendor `apply` 与 FlagGems 均在无残留 DeviceContext 下
+计时,保证两侧口径一致。
+
+真实 vendor 调用前,原/优化路径为 **0.541440/0.462336 ms**;调用后为
+**0.541696/0.462336 ms**,默认设备保持 CPU。泄漏已消除,优化收益在标准 runner 中也能
+体现。修复后的完整 BF16 结果即本节上表,原始 JSON 为
+`/tmp/moe_context_fix/bench_bf16.json`;完整 benchmark 1 passed,精度 20 passed、
+1 deselected。修复前的跨进程完整表不再作为该优化的最终验收依据。
