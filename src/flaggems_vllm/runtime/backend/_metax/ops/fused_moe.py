@@ -459,6 +459,7 @@ def _metax_tle_gemm1(
     top_k: tl.constexpr,
     FILTER_EXPERTS: tl.constexpr,
     EARLY_B_LOAD: tl.constexpr,
+    SELECTIVE_GVM_WAIT: tl.constexpr,
 ):
     BLOCK_N: tl.constexpr = 64
     pid = tl.program_id(axis=0)
@@ -530,7 +531,9 @@ def _metax_tle_gemm1(
         tle.gpu.metax.async_copy_global_to_local(a_ptrs3, a_smem.slot(3))
     b_ptrs3 = tle.extract_tile(b_ptrs, (0, 3), [BLOCK_K, 32])
     tle.gpu.metax.async_copy_global_to_local(b_ptrs3, b_smem.slot(3))
-    tle.gpu.metax.gvm_arrive(12 if BLOCK_M == 128 else 0)
+    tle.gpu.metax.gvm_arrive(
+        12 if BLOCK_M == 128 else (8 if SELECTIVE_GVM_WAIT else 0)
+    )
     tle.gpu.metax.barrier()
 
     a_step = tl.full((BLOCK_M, BLOCK_K), BLOCK_K, tl.int32)
@@ -650,7 +653,9 @@ def _metax_tle_gemm1(
         if BLOCK_M == 128:
             c22 = tl.dot(a2, b2, c22, input_precision="tf32")
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.metax.gvm_arrive(
+            8 if BLOCK_M == 128 else (2 if early_b and SELECTIVE_GVM_WAIT else 0)
+        )
         tle.gpu.metax.barrier_shared()
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
 
@@ -760,6 +765,7 @@ def _prewarm_large_tensor_layout(
     em,
     has_topk_weights,
     early_b_load=False,
+    selective_gvm_wait=False,
 ):
     device = torch.cuda.current_device()
     a_rows = 128 if gemm_stage == 1 else 1024
@@ -817,6 +823,7 @@ def _prewarm_large_tensor_layout(
             BLOCK_K=128,
             top_k=top_k,
             EARLY_B_LOAD=early_b_load,
+            SELECTIVE_GVM_WAIT=selective_gvm_wait,
             **options,
         )
     else:
@@ -851,6 +858,7 @@ def launch_metax_tle_gemm1(
     layout_tune=True,
     expert_chunk_size=None,
     early_b_load=False,
+    selective_gvm_wait=False,
 ):
     grid = (
         triton.cdiv(sorted_token_ids.numel(), block_m)
@@ -871,6 +879,7 @@ def launch_metax_tle_gemm1(
             sorted_token_ids.numel(),
             topk_weights is not None,
             early_b_load=early_b_load,
+            selective_gvm_wait=selective_gvm_wait,
         )
     chunks = (
         ((0, b.size(0)),)
@@ -907,6 +916,7 @@ def launch_metax_tle_gemm1(
             top_k=top_k,
             FILTER_EXPERTS=expert_chunk_size is not None,
             EARLY_B_LOAD=early_b_load,
+            SELECTIVE_GVM_WAIT=selective_gvm_wait,
             num_warps=num_warps,
             num_stages=num_stages,
             pipeline=pipeline,
@@ -1407,6 +1417,7 @@ def _apply_metax_tle_config(
             PAIR_GATE_UP_DOT=True,
             METAX_TLE_GEMM1=True,
             EARLY_B_LOAD=M == 1036,
+            SELECTIVE_GVM_WAIT=M == 1036,
         )
         config.pop("UNFUSE_SILU", None)
         if (N, K) == (256, 2048) and M == 13422:
@@ -3619,6 +3630,7 @@ def invoke_fused_moe_triton_kernel(
             config.get("pipeline", "cpasync"),
             expert_chunk_size=expert_chunk_size,
             early_b_load=config.get("EARLY_B_LOAD", False),
+            selective_gvm_wait=config.get("SELECTIVE_GVM_WAIT", False),
         )
         return
 

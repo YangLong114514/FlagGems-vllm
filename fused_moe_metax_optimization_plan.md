@@ -802,3 +802,61 @@ DeviceContext 给后续 torch 调用增加 host 开销,掩盖了 78 us 的 GEMM1
 体现。修复后的完整 BF16 结果即本节上表,原始 JSON 为
 `/tmp/moe_context_fix/bench_bf16.json`;完整 benchmark 1 passed,精度 20 passed、
 1 deselected。修复前的跨进程完整表不再作为该优化的最终验收依据。
+
+
+## 第八轮：BM64 数据依赖导向的选择性等待(2026-12-07,GPU2)
+
+本轮从 `c55a007` 新建 `exp/fused-moe-metax-bm64-pipeline`,按 Slot 的 RAW/WAR
+依赖重新检查 Prologue 和稳态 K 循环。最终只保留 `SELECTIVE_GVM_WAIT`,在 Qwen
+`M=1036` 的 BM64 `EARLY_B_LOAD` 路径启用;BM128、GEMM2 和其他 shape 不变。
+
+### 独立 modulo 与部分双缓冲实验
+
+先实现独立 BM64 modulo kernel:当前轮 A0/A1/B0–B3 全部保存在寄存器,集中发起
+下一轮拷贝,稳态使用一次 RAW 等待和一次 WAR barrier,不增加 Shared Memory。数值正确,
+但完整 `1036/128` 为 0.470 ms,慢于当前 0.462 ms;移除旧 `iglp/sched_bound` 后约
+0.4695 ms,仍未反超,因此独立 kernel 未保留。
+
+随后尝试 B2/B3 部分双缓冲。BK128 下逻辑 Shared Memory 从 48 KiB 增至 64 KiB,但后端
+实际要求 80–96 KiB,超过 64 KiB 硬件上限,所有 layout 候选均不可编译。BK64 虽能容纳,
+但运行时 Slot 版本即使改为全量 `gvm_arrive(0)` 仍有错误结果,早期低延迟和 NaN/错误
+数据全部作废。最终不保留任何双缓冲或 BK64 改动,也不把错误同步方案计为收益。
+
+### 最终保留的 DAG 调整
+
+BK128 下每次 async copy 对应两个 outstanding 请求。Prologue 共六次拷贝,首次等待由
+`gvm_arrive(0)` 改为 `gvm_arrive(8)`:只等待最早的 A0/B0 两个拷贝完成,允许
+A1/B1/B2/B3 的八个请求继续执行;原有第二次等待仍保证其余数据在使用前完成。
+
+稳态第一次 next-K 等待前,A0(next)、B0/A1/B1/B2(next) 共十个请求。等待阈值由 0
+改为 2,只等待 A0/B0/A1/B1 所需的八个请求,让 B2 的最后两个请求与后续 Dot 重叠。
+第二次 `gvm_arrive(0)+barrier_shared` 完全保留,保证 B2/B3 在下一轮提前读取前完成,
+A1/B1 的可见性也由两次 barrier 覆盖。该方案没有删除必要同步,也没有改变 Slot 生命周期。
+
+### 控制变量结果
+
+`1036/128`、seed 42、1000 ms warmup/100 ms rep、同进程交错测量:
+
+| 版本 | 轮数 | 中位数(ms) | 相对上一版 |
+|---|---:|---:|---:|
+| 第七轮 EARLY_B_LOAD | 7 | 0.462336 | 基线 |
+| 仅稳态选择性等待 | 7 | 0.446208 | 快 3.49% |
+| 再加 Prologue 选择性等待 | 5 | **0.445440** | 快 0.17%,累计快 3.65% |
+
+同进程原/新路径输出逐位一致。`1036/512` 五轮中位数为 1.323008→1.322496 ms,
+约 0.04%,属于持平,无明显回退。
+
+mcTracer 对开关两侧分别采集 20 个稳态迭代。GEMM1 中位数由 715.776 us 降至
+695.936 us,减少 19.84 us(2.77%),与完整算子约 16.9 us 的收益一致。两侧均为
+254 registers/thread、65536 bytes Shared Memory、49% mtreg occupancy,资源占用未增加。
+trace 环境下的绝对时间不与 do_bench 混用;此前会误命中初始化 kernel 的 mcProfiler
+数据未用于本轮结论。
+
+### 完整验收
+
+PR1471 venv 保持只读,精度测试 **20 passed,1 deselected**,完整 BF16 benchmark
+**1 passed**。完整 runner 的 `1036/128` 为 0.447232 ms、SpeedUp **0.9519**,第七轮
+修复 DeviceContext 后为 0.462336 ms、0.9241。十档平均 SpeedUp 为 **0.9257**,上一轮
+为 0.9212;其他未改 shape 存在跨进程波动,不把其延迟差异归因于本优化。原始数据为
+`/tmp/moe_pipeline/bench_bf16.json`,有效 trace 位于
+`/tmp/moe_pipeline/mctracer/trace_{before,after}_valid`。
