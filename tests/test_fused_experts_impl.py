@@ -824,6 +824,65 @@ def test_fused_moe_int8(config):
     assert_moe_close(result, ref, "int8")
 
 
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "ascend", reason="requires vllm-ascend")
+def test_fused_moe_int8_ascend_production_baseline():
+    """Validate the standalone vllm-ascend W8A8_DYNAMIC baseline adapter."""
+    from benchmark.test_fused_moe_int8 import production_moe_op
+
+    num_tokens, num_experts, hidden_size, intermediate_size, topk = (4, 8, 128, 256, 2)
+    dtype = torch.bfloat16
+    torch.manual_seed(0)
+    hidden_states = torch.randn(
+        num_tokens, hidden_size, device=device, dtype=dtype
+    )
+    w1_int8 = torch.randint(
+        -128,
+        127,
+        (num_experts, intermediate_size * 2, hidden_size),
+        device=device,
+        dtype=torch.int8,
+    )
+    w2_int8 = torch.randint(
+        -128,
+        127,
+        (num_experts, hidden_size, intermediate_size),
+        device=device,
+        dtype=torch.int8,
+    )
+    w1_scale = (
+        torch.rand(num_experts, intermediate_size * 2, device=device) * 0.01 + 0.001
+    )
+    w2_scale = torch.rand(num_experts, hidden_size, device=device) * 0.01 + 0.001
+    gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = make_topk_routing(gating, topk, dtype)
+
+    native = production_moe_op("ascend")
+    assert native is not None
+    result = native(
+        hidden_states,
+        w1_int8,
+        w2_int8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+    )
+
+    w1_deq = (w1_int8.float() * w1_scale.unsqueeze(-1)).to(dtype)
+    w2_deq = (w2_int8.float() * w2_scale.unsqueeze(-1)).to(dtype)
+    ref = torch_fused_moe_quantized_reference(
+        hidden_states,
+        w1_deq,
+        w2_deq,
+        topk_weights,
+        topk_ids,
+        quant_mode="int8",
+    )
+    torch_device_fn.synchronize()
+    assert_moe_close(result, ref, "int8")
+
+
 def torch_fused_moe_weight_only_reference(
     hidden_states: torch.Tensor,
     w1_int: torch.Tensor,
