@@ -2027,3 +2027,38 @@ Qwen I=512 正式结果：
 | M=16384 | 2.591484 | 1.673312 | 35.43% | 6.952552 | 0.718485 |
 
 M=16384 的 down MAC ratio 从约 0.288 提升到 0.379，Native 约为 0.408。down 已明显缩小差距，但尚未完全追平；Qwen I=512 当前剩余主要瓶颈转为 MidQ、Route+Q1 和 down 的较小剩余差距。
+
+
+
+## 32. TCoreTypeAttr 编译错误的根因与绕行验证
+
+第 31 节的 DeepSeek TensorView G1 候选报 `expected mlir::hivm::TCoreTypeAttr`。后续源码和最小实验证明，这不是简单的 grouped 调度或 `core_mode` 缺失，而是当前 FlagTree TLE 与 CANN/BiShengIR 工具链的兼容性问题。
+
+### 32.1 关键证据
+
+- `TCoreTypeAttr` 是 HIVM 标记 CUBE/VECTOR 执行域的属性。虽然当前 kernel 同时含 DMA、dot 和 epilogue，但显式加入 `core_mode="cube"/"vector"` 后仍在相同位置失败。
+- `TensorViewLowering.cpp` 只支持 GM→UB 的 `tile_load`，而 dot 使用 L1/L0。显式增加 UB→L1 staging 仍失败，因此内存空间不匹配不是唯一原因。
+- 不带 dot 的 A gather view 和 B partition view 最小实验都失败；INT8 换成 BF16 也失败，排除 grouped 逻辑和 INT8 dtype 单一因素。
+- **FlagTree 官方自带的 `test_gather_sd_sparse_oob` 在当前环境也以同样的 `TCoreTypeAttr` 错误失败。** 这说明不是本仓库 MoE kernel 特有错误，而是 TLE 生成的 MLIR bytecode 与当前 CANN 9.2.1 解析器不兼容。FlagTree 性能测试注释中的历史环境为 CANN 9.0.0；具体版本变更点仍需 FlagTree/CANN 版本 diff 确认。
+
+### 32.2 已尝试但无效的绕行
+
+| 尝试 | 结果 |
+|---|---|
+| 显式 Cube/Vector scope | 仍在 `tile_load` 处报 `TCoreTypeAttr` |
+| UB→L1 staging | 仍然失败 |
+| INT8 改 BF16 最小实验 | 仍然失败 |
+| `use_bytecode=False` | 绕过原阶段后，改为 `Dialect '' not found for custom op 'to'` |
+| block pointer `boundary_check` | 当前安装的 `tl.make_block_ptr` 不接受该参数 |
+
+因此不能通过简单开关或 scope 修复。直接修改 MLIR 属性或编译器 pass 需要重建并验证 FlagTree，不应在生产算子里临时拼接绕过。
+
+### 32.3 可行替代路径
+
+`native_matmul_dsa.py` 的 `dsa.copy → L1 → tl.dot` 已在当前环境通过测试，说明 DSA 本身可用，失败集中在 TensorView `tile_load` lowering。后续可选方向为：
+
+1. 使用与 FlagTree 测试匹配的 FlagTree/CANN 版本，或由工具链维护者修复该 lowering 后再启用 TensorView。
+2. 对完整 tile 使用 `dsa.copy` 到 L1；小 expert 尾块需要 padded 布局，或保留 masked `tl.load` 后显式转 L1。前者有重排成本，后者接近当前实现，不保证收益。
+3. 继续保留当前普通 Triton 最优实现，不把 `use_bytecode=False`、scope 或未验证 staging 当成修复。
+
+远程提交 `0aa5afb` 保留已验证的 MidQ 和 down GEMM 优化，不受这些 TLE 实验影响。相关最小实验位于 `.pytest_cache/test_tle_view_minimal.py` 和 `.pytest_cache/test_dsa_copy_boundary.py`。
