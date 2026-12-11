@@ -23,7 +23,6 @@ import triton.language as tl
 import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.ops.fused_moe import (
-    _int8_quantize_per_token_triton,
     _per_token_int8_values,
     _round_to_int8_even,
 )
@@ -580,6 +579,54 @@ def _int8_quantize_rows_resident_magic_kernel(
 
 
 @triton.jit
+def _int8_quantize_row_flat_magic_kernel(
+    X,
+    Q,
+    scales,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    STEPS: tl.constexpr,
+    OVERLAP: tl.constexpr,
+    RESIDENT: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    columns = tl.arange(0, BLOCK_K)
+    eps = tl.full((), 1e-10, tl.float32).to(X.dtype.element_ty).to(tl.float32)
+    if RESIDENT:
+        x = tl.load(X + row * K + columns).to(tl.float32)
+        amax = tl.max(tl.abs(x), axis=0)
+        nan_term = tl.sum(tl.where(x != x, x, 0.0), axis=0)
+        amax = tl.maximum(amax, eps) + nan_term
+        scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
+        tl.store(scales + row, scale)
+        q = _round_to_int8_even_magic(tl.div_rn(x, scale))
+        tl.store(Q + row * K + columns, q)
+    else:
+        amax = tl.zeros((), tl.float32)
+        nan_term = tl.zeros((), tl.float32)
+        for step in tl.range(0, STEPS):
+            start = step * BLOCK_K
+            if OVERLAP and step == STEPS - 1:
+                start = K - BLOCK_K
+            offsets = columns + start
+            x = tl.load(X + row * K + offsets).to(tl.float32)
+            amax = tl.maximum(amax, tl.max(tl.abs(x), axis=0))
+            nan_term += tl.sum(tl.where(x != x, x, 0.0), axis=0)
+
+        amax = tl.maximum(amax, eps) + nan_term
+        scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
+        tl.store(scales + row, scale)
+        for step in tl.range(0, STEPS):
+            start = step * BLOCK_K
+            if OVERLAP and step == STEPS - 1:
+                start = K - BLOCK_K
+            offsets = columns + start
+            x = tl.load(X + row * K + offsets)
+            q = _round_to_int8_even_magic(tl.div_rn(x.to(tl.float32), scale))
+            tl.store(Q + row * K + offsets, q)
+
+
+@triton.jit
 def _int8_quantize_rows_stats_kernel(
     X,
     Q,
@@ -677,7 +724,11 @@ def _int8_quantize_rows_stats_kernel(
             )
         else:
             x = tl.load(X + row_offsets[:, None] + offsets[None, :])
-        q = _round_to_int8_even(tl.div_rn(x.to(tl.float32), scale[:, None]))
+        quotient = tl.div_rn(x.to(tl.float32), scale[:, None])
+        if K >= 4096:
+            q = _round_to_int8_even_magic(quotient)
+        else:
+            q = _round_to_int8_even(quotient)
         if MASK_K or MASK_M:
             tl.store(Q + row_offsets[:, None] + offsets[None, :], q, mask=mask)
         else:
@@ -1382,7 +1433,7 @@ def _gemm_config(m, n, k, groups):
     else:
         block_m = 128
     block_n = max(16, min(128, triton.next_power_of_2(n)))
-    block_k = max(32, min(128, triton.next_power_of_2(k)))
+    block_k = 512 if k >= 1024 else max(32, min(128, triton.next_power_of_2(k)))
     return block_m, block_n, block_k
 
 
@@ -1390,10 +1441,19 @@ def _grouped_matmul_int8(x, weight, x_scale, weight_scale, group_list, out_dtype
     groups, n, k = weight.shape
     output = torch.empty((x.shape[0], n), dtype=out_dtype, device=x.device)
     block_m, block_n, block_k = _gemm_config(x.shape[0], n, k, groups)
-    if k <= 256 and n >= 256:
+    if k >= 512:
+        block_k = 512
+    if k >= 1024 and n >= 256:
+        block_n = 256
+    elif k <= 256 and n >= 256:
         block_n = 256
     with torch_device_fn.device(x.device):
         num_cores = _get_aic_core_num(x.device.index)
+        pipeline = (
+            dict(multibuffer=True, unit_flag=True, sync_solver=False)
+            if k >= 512
+            else {}
+        )
         _grouped_matmul_int8_kernel[(num_cores,)](
             x,
             weight,
@@ -1407,6 +1467,7 @@ def _grouped_matmul_int8(x, weight, x_scale, weight_scale, group_list, out_dtype
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
+            **pipeline,
         )
     return output
 
@@ -1429,6 +1490,11 @@ def _grouped_matmul_silu_int8(x, weight, x_scale, weight_scale, group_list, out_
     with torch_device_fn.device(x.device):
         num_cores = _get_aic_core_num(x.device.index)
         storage = tl.bfloat16 if out_dtype == torch.bfloat16 else tl.float16
+        pipeline = (
+            dict(multibuffer=True, unit_flag=True, sync_solver=False)
+            if k >= 1024
+            else {}
+        )
         if emit_stats:
             _grouped_matmul_silu_stats_int8_kernel[(num_cores,)](
                 x,
@@ -1446,6 +1512,7 @@ def _grouped_matmul_silu_int8(x, weight, x_scale, weight_scale, group_list, out_
                 BLOCK_N=block_n,
                 BLOCK_K=block_k,
                 storage_dtype=storage,
+                **pipeline,
             )
         else:
             _grouped_matmul_silu_int8_kernel[(num_cores,)](
@@ -1464,6 +1531,7 @@ def _grouped_matmul_silu_int8(x, weight, x_scale, weight_scale, group_list, out_
                 BLOCK_K=block_k,
                 FUSE_QUANT=False,
                 storage_dtype=storage,
+                **pipeline,
             )
     return output, tile_amax, tile_nan
 
@@ -1506,8 +1574,13 @@ def _grouped_matmul_silu_quant_int8(
     return output, output_scale
 
 
-def _quant_tile_config(rows, columns):
-    if columns <= 2048:
+def _quant_tile_config(rows, columns, narrow_stats=False):
+    if narrow_stats:
+        block_k = 512
+        steps = triton.cdiv(columns, block_k)
+        mask_k = False
+        overlap = columns % block_k != 0
+    elif columns <= 2048:
         block_k = triton.next_power_of_2(columns)
         steps = 1
         mask_k = block_k != columns
@@ -1517,7 +1590,7 @@ def _quant_tile_config(rows, columns):
         steps = triton.cdiv(columns, block_k)
         mask_k = False
         overlap = columns % block_k != 0
-    tile_budget = 2048 if columns <= 1024 else block_k
+    tile_budget = 2048 if narrow_stats or columns <= 1024 else block_k
     row_tile = max(1, min(32, tile_budget // block_k, triton.next_power_of_2(rows)))
     return block_k, steps, mask_k, overlap, row_tile, rows % row_tile != 0
 
@@ -1525,8 +1598,6 @@ def _quant_tile_config(rows, columns):
 def _quantize_int8(x, tile_amax=None, tile_nan=None):
     rows, columns = x.shape
     use_stats = tile_amax is not None
-    if columns == 2048 and not use_stats:
-        return _int8_quantize_per_token_triton(x)
     quantized = torch.empty((rows, columns), dtype=torch.int8, device=x.device)
     scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
     if rows == 0:
@@ -1543,8 +1614,25 @@ def _quantize_int8(x, tile_amax=None, tile_nan=None):
             num_warps=4,
         )
         return quantized, scale
+    if columns >= 2048 and (not use_stats or columns == 2048):
+        resident = columns == 2048
+        block_k = 2048
+        _int8_quantize_row_flat_magic_kernel[(rows,)](
+            x,
+            quantized,
+            scale,
+            K=columns,
+            BLOCK_K=block_k,
+            STEPS=triton.cdiv(columns, block_k),
+            OVERLAP=columns % block_k != 0,
+            RESIDENT=resident,
+            num_warps=4,
+            num_stages=1 if resident else 2,
+        )
+        return quantized, scale
+    narrow_stats = use_stats and columns >= 4096
     block_k, steps, mask_k, overlap, row_tile, mask_m = _quant_tile_config(
-        rows, columns
+        rows, columns, narrow_stats
     )
     num_stat_tiles = tile_amax.shape[1] if use_stats else 1
     grid = (triton.cdiv(rows, row_tile),)
@@ -1567,6 +1655,7 @@ def _quantize_int8(x, tile_amax=None, tile_nan=None):
             OVERLAP=overlap,
             MASK_M=mask_m,
             num_warps=4,
+            num_stages=2 if narrow_stats else 1,
         )
     else:
         _int8_quantize_rows_kernel[grid](

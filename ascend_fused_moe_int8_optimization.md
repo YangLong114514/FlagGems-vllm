@@ -1316,3 +1316,714 @@ pytest --confcutdir=benchmark -q -s benchmark/test_fused_moe_int8.py \
 需要区分两类对照：Q1 的约 1.78x 是“关闭自动分块后的非 persistent 参考实现”与手写 persistent 的 kernel 级对比；上一轮正式最优 Q1 已约为 0.85～0.87 ms。以 M=16384 为例，Q1 从 0.868496 ms 降为 0.866668 ms，完整 MoE 仅从 4.596877 ms 变为 4.596312 ms。因此 persistent 相对上一轮最优实现的完整算子增量约为 0%～2%，平均 SpeedUp 变化约 1%，不能与 kernel 级 1.78x 直接比较。正式 benchmark 不同进程之间还存在路由和 Native 延迟波动。
 
 最终保留 Q1 persistent；MidQ 和 Unpermute 保持上一轮最优的非 persistent 实现。
+
+
+## 22. 原子路由、I=512 融合与纯 Triton GEMM pipeline
+
+本轮不调用 CANN 原生算子或 Ascend C，只使用 Triton 与现有 grouped_matmul 编译参数。
+
+### 22.1 原子计数路由未采用
+
+尝试用 `atomic_add` 替代 chunk sort：count/meta 后，每个 top-k pair 对 expert offset 原子加一并直接写 inverse。该写法在 `sem="relaxed"`、`scope="gpu"` 下仍产生重复 destination，无法形成合法的 0..N-1 排列，因此未合入。也说明不能仅凭算法可行性假设当前 Triton 后端的原子返回语义可靠。
+
+### 22.2 I=512 全融合未采用
+
+现有 `_grouped_matmul_silu_quant_int8` 在 `BLOCK_M=16, BLOCK_N=512` 下 Cbuf 溢出。缩小到 `BLOCK_M=1/2/4/8` 虽可编译，但权重重复读取导致性能恶化到数十至数百毫秒；`num_stages=1/2` 与开关多缓冲也无法解决。故保留 BF16 cache2 + 独立量化，后续如需融合应设计新的分块 epilogue，而不是复用该 tile。
+
+### 22.3 纯 Triton GEMM 配置
+
+对 down GEMM 试验 `tl.dot(..., acc)`、`dot_pad_only_k`、panel swizzle、tile 大小和 pipeline 参数。结果：
+
+- `BLOCK_K=512`：down 从 2.319 ms 降为 1.153 ms。
+- `BLOCK_N=256`：进一步降为 1.735 ms。
+- 叠加 `multibuffer=True, unit_flag=True, sync_solver=False`：降为 0.877 ms。
+- gate/up 使用 `BLOCK_M=128, BLOCK_N=128, BLOCK_K=512` 加 pipeline：从 3.586 ms 降为 1.598 ms。
+- Qwen I=128 同样受益：gate/up 从 0.922 ms 降为 0.482 ms，down 从 0.639 ms 降为 0.383 ms。
+
+正式配置：
+
+- `K >= 1024`：`BLOCK_K=512`。
+- down GEMM：`BLOCK_N=256`（N>=256）。
+- gate/up GEMM：保持 `BLOCK_N=128`。
+- 大 K 路径启用 `multibuffer=True, unit_flag=True, sync_solver=False`。
+
+### 22.4 代表 Shape Profile
+
+| Shape | 上轮总时间 (ms) | 本轮总时间 (ms) | 变化 |
+|---|---:|---:|---:|
+| Qwen I=128 M=16384 | 4.563128 | 4.567488 | 基本持平 |
+| Qwen I=512 M=16384 | 9.793884 | 7.739048 | -21.0% |
+| 285B prefill | 63.917828 | 31.030820 | -51.5% |
+| DeepSeek M=256 | 18.241432 | 9.656504 | -47.0% |
+
+Qwen I=512 对 Native 的 SpeedUp 从约 0.50 提升到约 0.63；285B 和 DeepSeek 的 GEMM 时间也分别约减半。Qwen I=128 未回退。
+
+完整功能组合 29 passed，无 Torch compute fallback，Python 语法与 `git diff --check` 均通过。
+
+
+### 22.5 正式全量 benchmark 结果
+
+执行：
+
+```bash
+PYTHONPATH="src:$PYTHONPATH" ASCEND_RT_VISIBLE_DEVICES=2 \
+pytest --confcutdir=benchmark -q -s benchmark/test_fused_moe_int8.py \
+  --mode kernel --record json \
+  --output .pytest_cache/fused_moe_int8_25_kernel_gemm_pipeline.json
+# 1 passed in 341.20s
+```
+
+| Shape | 上轮 SpeedUp | 本轮 SpeedUp |
+|---|---:|---:|
+| Mixtral M=1 | 0.510291 | 0.937910 |
+| Mixtral M=512 | 0.423830 | 0.774407 |
+| DeepSeek M=1 | 0.534281 | 0.836811 |
+| DeepSeek M=256 | 0.416100 | 0.776399 |
+| Qwen I=128 M=1036 | 0.863549 | 0.835712 |
+| Qwen I=128 M=4435 | 0.971322 | 0.974683 |
+| Qwen I=128 M=4108 | 0.969353 | 0.962649 |
+| Qwen I=128 M=13422 | 0.930140 | 0.926979 |
+| Qwen I=128 M=16384 | 0.950035 | 0.949078 |
+| Qwen I=512 M=1036 | 0.514387 | 0.625853 |
+| Qwen I=512 M=4435 | 0.532219 | 0.651219 |
+| Qwen I=512 M=4108 | 0.549471 | 0.667104 |
+| Qwen I=512 M=13422 | 0.499655 | 0.628194 |
+| Qwen I=512 M=16384 | 0.506572 | 0.629309 |
+| 285B prefill | 0.375007 | 0.763229 |
+| 285B decode | 0.589988 | 1.096304 |
+
+- Qwen 10 Shape 几何平均 SpeedUp：0.697759 -> 0.770923；算术平均：0.728670 -> 0.785078。
+- 全量 25 Shape 几何平均：0.522944 -> 0.783289；算术平均：0.553966 -> 0.793683。
+- Qwen I=512 大 Shape 从约 0.50 提升到 0.63～0.67；285B prefill 提升约 2.03x，decode 达到 1.096x。
+- Qwen I=128 大 Shape 保持在约 0.93～0.97，没有回退。
+
+完整功能组合 29 passed，无 Torch compute fallback，Python 语法与 `git diff --check` 均通过。本轮未调用 CANN 原生算子或 Ascend C。
+
+
+
+## 23. GEMM pipeline 后的全量 Profile 复查
+
+### 23.1 采集口径
+
+对当前最终实现重新采集完整 25 Shape、Native/FlagGems 共 50 份 Profile。采集口径与第 17 节一致：同一 Shape 两边共享输入，各预热 2 次，Profiler 内执行 5 次，数值为每次调用的设备 kernel 时间之和；环境为 Ascend 910B4、CANN 9.2.1、torch_npu 2.10.0.post7，开启 Level1 PipeUtilization。路由权重 FP32 转换计入 Unpermute。
+
+原始数据位于 `.pytest_cache/ascend_int8_distribution/summary.json`，阶段表为 `stage_summary.csv/json`，家族汇总为 `family_summary.csv`，与第 17 节旧全量 Profile 的比较为 `comparison_to_previous_full.json`。旧数据备份在 `.pytest_cache/ascend_int8_distribution_pre_gemm_pipeline/`。
+
+下表的“旧 Gems”是第 17 节全量 Profile，不只是第 22 节 GEMM 调参前的紧邻版本。因此总时间变化包含第 18～22 节的路由、非 GEMM 和 GEMM pipeline 全部收益；单次 GEMM pipeline 的紧邻收益仍以第 22 节为准。Profile SpeedUp 是本轮同输入设备时间之比，正式 benchmark 结果见第 22.5 节，两种口径不混用。
+
+### 23.2 全部 25 Shape 结果
+
+单位均为 ms；Gems 变化为相对第 17 节旧全量 Profile 的 FlagGems 延迟变化。
+
+| Shape (M,E,H,I,K) | Native | 旧 Gems | 本轮 Gems | Gems 变化 | Profile SpeedUp |
+|---|---:|---:|---:|---:|---:|
+| (1,8,4096,14336,2) | 0.325692 | 0.656128 | 0.355584 | -45.81% | 0.915935 |
+| (4,8,4096,14336,2) | 0.622748 | 1.673096 | 0.783124 | -53.19% | 0.795210 |
+| (16,8,4096,14336,2) | 1.005496 | 2.224376 | 1.195156 | -46.27% | 0.841309 |
+| (64,8,4096,14336,2) | 1.023120 | 3.011988 | 1.491220 | -50.49% | 0.686096 |
+| (128,8,4096,14336,2) | 1.049804 | 3.049928 | 1.559268 | -48.88% | 0.673267 |
+| (256,8,4096,14336,2) | 1.082512 | 3.376100 | 1.804592 | -46.55% | 0.599865 |
+| (512,8,4096,14336,2) | 1.759480 | 4.412544 | 2.290908 | -48.08% | 0.768027 |
+| (1,256,7168,2048,8) | 0.366536 | 0.645404 | 0.385772 | -40.23% | 0.950136 |
+| (4,256,7168,2048,8) | 0.938988 | 2.079408 | 1.114180 | -46.42% | 0.842761 |
+| (16,256,7168,2048,8) | 3.188960 | 6.754996 | 3.861312 | -42.84% | 0.825875 |
+| (64,256,7168,2048,8) | 6.599164 | 15.233216 | 8.091172 | -46.88% | 0.815601 |
+| (128,256,7168,2048,8) | 7.451424 | 17.386884 | 9.259752 | -46.74% | 0.804711 |
+| (256,256,7168,2048,8) | 7.584308 | 18.318196 | 9.692840 | -47.09% | 0.782465 |
+| (1036,256,2048,128,8) | 0.556904 | 0.686044 | 0.614732 | -10.39% | 0.905930 |
+| (4435,256,2048,128,8) | 1.549812 | 1.954248 | 1.603228 | -17.96% | 0.966682 |
+| (4108,256,2048,128,8) | 1.385664 | 1.798404 | 1.468956 | -18.32% | 0.943299 |
+| (13422,256,2048,128,8) | 3.615536 | 5.099024 | 3.910384 | -23.31% | 0.924599 |
+| (16384,256,2048,128,8) | 4.300908 | 6.043628 | 4.542180 | -24.84% | 0.946882 |
+| (1036,256,2048,512,8) | 0.898220 | 1.881792 | 1.425592 | -24.24% | 0.630068 |
+| (4435,256,2048,512,8) | 1.929824 | 4.253756 | 2.903636 | -31.74% | 0.664623 |
+| (4108,256,2048,512,8) | 1.778608 | 3.876512 | 2.671164 | -31.09% | 0.665855 |
+| (13422,256,2048,512,8) | 4.166444 | 10.200976 | 6.606356 | -35.24% | 0.630672 |
+| (16384,256,2048,512,8) | 4.848856 | 12.078356 | 7.833100 | -35.15% | 0.619021 |
+| (8192,256,4096,4096,8) | 23.771176 | 65.182216 | 31.119312 | -52.26% | 0.763872 |
+| (1,256,4096,4096,8) | 0.399356 | 0.664624 | 0.351404 | -47.13% | 1.136458 |
+
+全部 25 Shape 求和，Native 为 82.199540 ms，FlagGems 从 192.541844 ms 降为 106.934924 ms，下降 44.46%。逐 Shape Profile SpeedUp 几何平均从 0.486068 提升到 0.792939，算术平均从 0.504264 提升到 0.803969。正式 `--mode kernel` 的对应均值为 0.783289/0.793683，与 Profile 结论一致；绝对数值差异来自测量方法和跨进程输入、路由波动。
+
+### 23.3 家族性能分布
+
+家族 SpeedUp 为家族内耗时求和后的 Native/FlagGems，不等于逐 Shape SpeedUp 的算术或几何平均。占比为 FlagGems 本家族总设备时间中的阶段比例。
+
+| Family | Native Total | FlagGems Total | 家族 SpeedUp | Route+Q1 | GEMM1 | MidQ | GEMM2 | Unpermute |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Mixtral 7 Shape | 6.868852 | 9.479852 | 0.724574 | 4.0% | 52.9% | 10.5% | 31.9% | 0.7% |
+| DeepSeek 6 Shape | 26.129380 | 32.405028 | 0.806337 | 1.6% | 65.7% | 1.4% | 30.8% | 0.5% |
+| Qwen I=128 5 Shape | 11.408824 | 12.139480 | 0.939812 | 34.2% | 29.5% | 0.0% | 23.2% | 13.1% |
+| Qwen I=512 5 Shape | 13.621952 | 21.439848 | 0.635357 | 19.9% | 24.4% | 14.6% | 34.0% | 7.2% |
+| 285B 2 Shape | 24.170532 | 31.470716 | 0.768032 | 4.1% | 44.1% | 27.5% | 22.5% | 1.7% |
+
+### 23.4 全部 Shape 的阶段收益与剩余差距
+
+| 阶段 | 旧 Gems | 本轮 Gems | Gems 降幅 | 本轮 Native | 本轮 Gems-Native 差距 | 总差距贡献 |
+|---|---:|---:|---:|---:|---:|---:|
+| Route+Q1 | 15.825580 | 10.619664 | 32.90% | 4.741452 | +5.878212 | 23.76% |
+| GEMM1 | 94.427120 | 48.996208 | 48.11% | 48.003296 | +0.992912 | 4.01% |
+| MidQ | 15.100844 | 13.250000 | 12.26% | 0.138384 | +13.111616 | 53.01% |
+| GEMM2 | 59.755624 | 30.191164 | 49.48% | 24.223308 | +5.967856 | 24.13% |
+| Unpermute | 7.432676 | 3.877888 | 47.83% | 4.106924 | -0.229036 | -0.93% |
+| Other | 0.000000 | 0.000000 | — | 0.986176 | -0.986176 | -3.99% |
+| Total | 192.541844 | 106.934924 | 44.46% | 82.199540 | +24.735384 | 100% |
+
+Native 的融合 GMM1 已包含 SwiGLU 和中间量化，所以 MidQ 差距是按逻辑阶段归因，不表示 Native 完全没有中间量化成本。当前 FlagGems-Native 总差距已从第 17 节的约 110.380 ms 降为 24.735 ms。GEMM1 总量只比 Native 多 0.993 ms，已不再是全局第一瓶颈；MidQ、GEMM2、Route+Q1 分别解释当前总差距的 53.01%、24.13%、23.76%。Unpermute 总量已略快于 Native。
+
+### 23.5 代表 Shape 的瓶颈变化和硬件指标
+
+MAC ratio 为 AIC MAC 流水耗时占比，按同一阶段 kernel 时间加权，不是端到端利用率。
+
+| Shape | Impl | Total | Route+Q1 | GEMM1 ms / MAC | MidQ | GEMM2 ms / MAC | Unpermute |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Mixtral M=512 | Native | 1.759480 | 0.041452 | 1.081948 / 0.483 | 0.053768 | 0.554696 / 0.480 | 0.018276 |
+| 同上 | FlagGems | 2.290908 | 0.121936 | 1.063856 / 0.667 | 0.459760 | 0.624800 / 0.590 | 0.020556 |
+| DeepSeek M=256 | Native | 7.584308 | 0.063304 | 4.989548 / 0.151 | 0 | 2.454060 / 0.156 | 0.027188 |
+| 同上 | FlagGems | 9.692840 | 0.175508 | 6.302064 / 0.120 | 0.162576 | 2.981092 / 0.128 | 0.071600 |
+| Qwen I=128 M=16384 | Native | 4.300908 | 0.744684 | 1.502568 / 0.226 | 0 | 1.299132 / 0.114 | 0.702196 |
+| 同上 | FlagGems | 4.542180 | 1.651560 | 1.309616 / 0.298 | 0 | 0.941888 / 0.172 | 0.639116 |
+| Qwen I=512 M=16384 | Native | 4.848856 | 0.742508 | 2.006672 / 0.565 | 0 | 1.362528 / 0.407 | 0.683172 |
+| 同上 | FlagGems | 7.833100 | 1.720712 | 1.646396 / 0.720 | 1.288600 | 2.564172 / 0.289 | 0.613220 |
+| 285B prefill | Native | 23.771176 | 0.522620 | 16.011584 / 0.559 | 0 | 6.632768 / 0.663 | 0.550056 |
+| 同上 | FlagGems | 31.119312 | 1.288964 | 13.680060 / 0.770 | 8.656680 | 6.972268 / 0.741 | 0.521340 |
+| 285B decode | Native | 0.399356 | 0.011368 | 0.212016 / 0.128 | 0 | 0.123540 / 0.139 | 0.004544 |
+| 同上 | FlagGems | 0.351404 | 0.014636 | 0.209608 / 0.137 | 0.011288 | 0.112176 / 0.132 | 0.003696 |
+
+主要结论：
+
+1. **Qwen I=128 大 Shape 只剩路由和首次量化这一主要正向差距。** M=16384 的 GEMM1、GEMM2、Unpermute 分别比 Native 快 0.192952、0.357244、0.063080 ms，但 Route+Q1 慢 0.906876 ms；扣除 Native 辅助 kernel 后总差距仅 0.241272 ms。
+2. **Qwen I=512 的 GEMM1 已反超，剩余瓶颈是 MidQ、down GEMM 和 Route+Q1。** M=16384 的 GEMM1 为 1.646396 vs 2.006672 ms，MAC ratio 为 0.720 vs 0.565；但 MidQ 多 1.288600 ms、GEMM2 慢 1.201644 ms、Route+Q1 慢 0.978204 ms。down GEMM 的 MAC ratio 仍只有 0.289，低于 Native 的 0.407。
+3. **285B prefill 的两次 GEMM 都已接近或超过 Native，独立 MidQ 成为决定性差距。** GEMM1 快 2.331524 ms，GEMM2 仅慢 0.339500 ms，但独立 MidQ 为 8.656680 ms，大于 7.348136 ms 的总差距。后续继续做通用 GEMM tile 调参的收益空间有限，真正融合中间量化 epilogue 更直接。
+4. **DeepSeek 仍需优化 grouped GEMM 调度。** M=256 的 GEMM1/GEMM2 分别慢 1.312516/0.527032 ms，且两边 MAC ratio 都较低，不能仅靠峰值 Cube 利用率解释；小 M/group 的权重读取、tile 调度和流水空隙仍是重点。
+5. **Mixtral M=512 的主要差距也已转向 MidQ。** GEMM1 已略快于 Native，MidQ 为 0.459760 vs 0.053768 ms；GEMM2 和 Route+Q1 仍有较小差距。
+6. **285B decode 已稳定显示反超。** 本轮 Profile SpeedUp 为 1.136458，正式 benchmark 为 1.096304；绝对差距小，仍应避免把跨轮随机路由波动解释成额外优化收益。
+
+本轮不支持继续统一调整全部 Shape 的 GEMM 配置。后续优先级应为：独立 MidQ 的真正融合或新分块 epilogue、Qwen Route+Q1、Qwen I=512 down GEMM，以及 DeepSeek 小 M/group 的 grouped GEMM 调度。20x 目标仍未达到，但当前主要矛盾已与第 17 节明显不同。
+
+
+
+## 24. MidQ 独立量化优化
+
+第 23 节的全量 Profile 表明，独立 MidQ 是最大剩余差距。本轮不调用 CANN 原生量化或 Ascend C，仍使用纯 Triton，分别优化大 K stats、无 stats 宽行和 K=2048 路径；K=512 保留第 19 节的 16 行常驻实现。
+
+### 24.1 瓶颈与候选实验
+
+原实现存在三种情况：
+
+- 大 K stats 使用 `ROWS=1、BLOCK_K=1024` 的宽二维 tile，并使用通用 floor/fraction/odd RNE 舍入链。
+- 无 stats 的宽行使用同样的二维块，两遍读取 BF16 输入。
+- K=2048 调用通用单行量化，K=512 已经是 magic RNE + 16 行常驻单遍路径。
+
+参考 Ascend FP8 量化的一维连续块和窄块设计，分别试验 magic RNE、行块/列块、一维 flat tile、`num_warps` 和 `num_stages`。独立结果如下：
+
+| 场景 | 原实现 (ms) | 最佳候选 (ms) | 结论 |
+|---|---:|---:|---|
+| stats，65536x4096 | 8.647864 | 4.387764，二维 ROWS=4/BK=512/stages=2 | 采用；约 1.97x |
+| 同上 | 8.647864 | 4.379090，一维整行 | 与最佳二维基本持平，不额外引入 stats flat kernel |
+| stats，1024x14336 | 0.459760 | 0.259640，二维 ROWS=4/BK=512/stages=2 | 采用；约 1.77x |
+| 无 stats，1024x14336 | 0.669256 | 0.385832，一维 BK=2048/stages=2 | 采用；约 1.74x |
+| 无 stats，2048x2048 | 0.169004 | 0.128561，一维整行常驻 | 采用；约 1.31x |
+| 无 stats，131072x512 | 1.289818 | 1.288264，原 16 行常驻 | 一维方案约 3.88 ms，保留原路径 |
+
+只把通用 RNE 改为 magic RNE，285B stats 从约 8.40 ms 降为 6.55 ms；剩余收益主要来自 4 行 x 512 列的 tile。二维大块和更大的二维列块会因 UB 溢出无法编译。`num_warps=1/2/4/8` 对最佳配置影响很小，保留 4。
+
+小 decode 和非整除宽行也做了新旧 host 路径逐元素对拍：2/8/32/64 行 K=14336、8 行 K=4096、6 行 K=5136 和 8 行 K=2048 均一致，独立测量约有 1.03～1.21x 收益。
+
+### 24.2 最终路径
+
+| 输入形态 | 最终实现 |
+|---|---|
+| K=512，无 stats | 原 16 行常驻 magic RNE，不修改 |
+| K=2048 | 新的一维整行常驻 magic RNE，单遍读取 |
+| K>2048，无 stats | 新的一维 BLOCK_K=2048 宽行量化，两遍读取，magic RNE，stages=2 |
+| K>=4096，有 stats | 原 stats kernel 改为 ROWS=4、BLOCK_K=512、stages=2，大 K 使用 magic RNE |
+| 小 K stats | 保留原通用 RNE，避免额外 UB 和兼容性问题 |
+
+非整除宽行沿用 overlap 尾块语义；NaN、Inf、零行 epsilon、除法 `tl.div_rn` 和 INT8 clamp/RNE 语义不变。K=2048 手工传入 stats 时直接走一维常驻路径，避免原 stats 宽二维 tile 的 UB 溢出；生产 GMM 不会为该 K 生成 stats。
+
+### 24.3 正确性
+
+量化专项新增 K=2048 和全部 INT8 halfway 点，并直接对 PyTorch 动态量化参考校验 INT8 输出；stats 与非 stats 的 scale 继续要求逐元素一致。零行 scale 对 Torch 参考沿用原有 BF16 epsilon 的 `rtol=1e-3` 口径。
+
+完整组合：
+
+```bash
+PYTHONPATH="src:$PYTHONPATH" ASCEND_RT_VISIBLE_DEVICES=2 \
+pytest -q tests/test_fused_experts_impl.py::test_fused_moe_int8_ascend_dynamic_quant_scatter \
+  tests/test_fused_experts_impl.py::test_fused_moe_int8_ascend_quant_tile_stats \
+  tests/test_fused_experts_impl.py::test_fused_moe_int8_ascend_unsort_weighted_sum \
+  tests/test_fused_experts_impl.py::test_fused_moe_int8 \
+  tests/test_fused_experts_impl.py::test_fused_moe_int8_ascend_production_baseline
+# 30 passed in 123.17s
+```
+
+覆盖 NaN/Inf、signed zero、全部 halfway 点、非整除行和列、K=512/2048/4096/5136/14336、Native 直接对拍和完整 INT8 MoE。生产路径无 Torch compute fallback 检查为 0 violations，Python 语法与 `git diff --check` 通过。
+
+### 24.4 正式全量 kernel benchmark
+
+执行：
+
+```bash
+PYTHONPATH="src:$PYTHONPATH" ASCEND_RT_VISIBLE_DEVICES=2 \
+pytest --confcutdir=benchmark -q -s benchmark/test_fused_moe_int8.py \
+  --mode kernel --record json \
+  --output .pytest_cache/fused_moe_int8_25_kernel_midq.json
+# 1 passed in 395.11s，25 Shape 全部 SUCCESS
+```
+
+代表 Shape 与第 22.5 节正式结果对比：
+
+| Shape | 本轮 Native (ms) | 上轮 Gems (ms) | 本轮 Gems (ms) | 上轮 SpeedUp | 本轮 SpeedUp |
+|---|---:|---:|---:|---:|---:|
+| Mixtral M=1 | 0.329229 | 0.354603 | 0.347274 | 0.937910 | 0.948037 |
+| Mixtral M=512 | 1.847138 | 2.283133 | 2.141029 | 0.774407 | 0.862734 |
+| DeepSeek M=1 | 0.329954 | 0.384817 | 0.352325 | 0.836811 | 0.936506 |
+| DeepSeek M=256 | 7.559756 | 9.757057 | 9.624407 | 0.776399 | 0.785478 |
+| Qwen I=128 M=16384 | 4.394410 | 4.605383 | 4.598586 | 0.949078 | 0.955600 |
+| Qwen I=512 M=16384 | 4.881243 | 7.738813 | 7.788995 | 0.629309 | 0.626685 |
+| 285B prefill | 24.012343 | 31.159330 | 26.666459 | 0.763229 | 0.900470 |
+| 285B decode | 0.368787 | 0.344435 | 0.333920 | 1.096304 | 1.104416 |
+
+Qwen K=512 路径未修改，其小幅变化属于跨进程测量波动。DeepSeek 小 Shape 还受到随机 expert 分布影响，不能把全部总时间变化都归因于 MidQ。
+
+家族逐 Shape SpeedUp 几何平均：
+
+| Family | 上轮 | 本轮 |
+|---|---:|---:|
+| Mixtral 7 Shape | 0.744018 | 0.777256 |
+| DeepSeek 6 Shape | 0.811047 | 0.831035 |
+| Qwen I=128 5 Shape | 0.928436 | 0.934753 |
+| Qwen I=512 5 Shape | 0.640133 | 0.639709 |
+| 285B 2 Shape | 0.914730 | 0.997243 |
+
+全量 25 Shape 几何平均 SpeedUp 为 **0.783289 -> 0.804093**，算术平均为 **0.793683 -> 0.814763**；Qwen 10 Shape 几何平均为 0.773285，算术平均为 0.787764。285B prefill 正式 SpeedUp 达到 0.900470，decode 保持反超。
+
+### 24.5 修改后代表 Shape Profile
+
+使用与第 23 节相同的 5 次 Level1 PipeUtilization Profile，采集 8 个代表 Shape，原始数据位于 `.pytest_cache/ascend_int8_midq_profile/summary.json`。
+
+| Shape | 本轮 Native Total | 旧 Gems Total | 本轮 Gems Total | Profile SpeedUp | 旧 MidQ | 本轮 MidQ | MidQ 降幅 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mixtral M=16 | 1.010184 | 1.195156 | 1.191008 | 0.848176 | 0.031608 | 0.020064 | 36.52% |
+| Mixtral M=64 | 1.026044 | 1.491220 | 1.381096 | 0.742920 | 0.077832 | 0.045528 | 41.50% |
+| Mixtral M=512 | 1.833140 | 2.290908 | 2.153676 | 0.851168 | 0.459760 | 0.262828 | 42.83% |
+| DeepSeek M=256 | 7.570240 | 9.692840 | 9.687788 | 0.781421 | 0.162576 | 0.106412 | 34.55% |
+| Qwen I=128 M=16384 | 4.302192 | 4.542180 | 4.538528 | 0.947927 | 0 | 0 | — |
+| Qwen I=512 M=16384 | 4.890576 | 7.833100 | 7.755736 | 0.630575 | 1.288600 | 1.288172 | 0.03% |
+| 285B prefill | 23.664764 | 31.119312 | 26.720424 | 0.885643 | 8.656680 | 4.287920 | 50.47% |
+| 285B decode | 0.401328 | 0.351404 | 0.356788 | 1.124836 | 0.011288 | 0.008628 | 23.56% |
+
+285B prefill 的 GEMM1/GEMM2 为 13.652940/6.968140 ms，旧值为 13.680060/6.972268 ms，未发生回退；总时间下降 4.398888 ms，与 MidQ 的 4.368760 ms 收益一致。Qwen I=128 和 I=512 的 GEMM 路径未改，Profile 仅有正常波动。
+
+本轮把最大单点 MidQ 约减半，但没有消除 BF16 cache2 的物化和读取。后续剩余重点为 Qwen I=512 的独立 MidQ/down GEMM、285B 的真正融合量化 epilogue，以及 Qwen Route+Q1；20x 总目标仍未达到。
+
+
+
+## 25. 全分支访存连续性审计与 Unpermute 实验
+
+本轮排查当前 Ascend INT8 Fused MoE 的所有执行分支，目标是减少离散 load。结论是：主要计算路径已经采用连续读，剩余不规则读集中在 Unpermute 的 top-k 行聚集；两种消除或合并该 gather 的候选均未取得可接受的正确性和总性能，因此本轮不修改生产 kernel。
+
+### 25.1 各分支的实际访问模式
+
+| 分支 | Load 模式 | 主要瓶颈与结论 |
+|---|---|---|
+| chunk count/meta | topk_ids 和 chunk_counts 均按线性偏移连续读取 | chunkscatter 的 MTE3 约 0.73，瓶颈在排序和离散写，不在这些 load |
+| Q1 persistent/single/wide | 每个 program 读连续 hidden 行，inverse 也按 flat id 连续读取 | MTE2 约 0.16、MTE3 约 0.65；当前是连续读+离散写，改回 sorted gather 会变成更差的离散读 |
+| GEMM1/GEMM2 | A 沿 K 连续，权重 `[N,K]` 沿 K 连续，scale 连续 | group 边界只改变 expert 基址，没有逐元素间接寻址；额外连续性标注不会改变全局内存访问 |
+| MidQ | cache2、qcache2 和 tile stats 都连续 | 第 24 节的一维/窄块优化已改善实际读路径；当前主要仍是 Vector 量化计算 |
+| Unpermute | inverse 和 weights 连续，cache3 按 inverse 聚集 top-k 行；每行内部 BLOCK_N 连续 | AIV MTE2 为 0.976～0.990，是唯一明显受读取侧限制的不规则访问 |
+| tiny/decode align | expert 权重或 sorted hidden 存在行级跳转，但行内连续 | 小 Shape 专用分支，不在当前 25 个主测 Shape；不能用多 kernel 通用路径直接替代 |
+| decode down | Q 和 expert 权重存在行级跳转，K 方向连续 | 同样是小 Shape 专用路径，保持现状 |
+
+因此，“所有 load 都连续”不是无成本改写。专家分组要求 GEMM 输入按 expert 排序，而最终输出需要按原 token 还原，重排必须发生在某个阶段。当前把它放在输出规模较小的路由和 Unpermute，而不是 GEMM 主数据流。
+
+### 25.2 候选一：top-k 二维批量 gather
+
+将原实现的 8 次一维行 load 合并为一个 `[top_k,BLOCK_N]` 二维 load，再用 `tl.sum` 归约。结果：
+
+| Shape | 原 Unpermute (ms) | 最佳二维 gather (ms) | 输出检查 |
+|---|---:|---:|---|
+| Qwen M=16384/H=2048/top-k=8 | 0.523877 | 0.578452 | 非逐元素一致，max diff=0.000244140625 |
+| 285B M=8192/H=4096/top-k=8 | 0.522809 | 0.585136 | 非逐元素一致，max diff=0.00390625 |
+
+大 Shape 性能回退约 10%，而且 `tl.sum` 改变原 top-k 顺序累加语义。小 Shape 虽然部分配置约快 5%～12%，但逐元素一致只是当前随机输入未触发舍入差异，不能据此推广，故不采用。
+
+### 25.3 候选二：down GEMM 重排输出以换取连续 Unpermute
+
+实验让 down GEMM 根据 forward permutation 直接按原 token/top-k 顺序写 cache3，随后 Unpermute 使用 identity permutation 完全连续读。总时间包含额外 inverse→forward 排列 kernel，输出与原路径逐元素一致。
+
+| Shape | 原 down+Unpermute (ms) | 连续 Unpermute 方案 (ms) | 原/新 |
+|---|---:|---:|---:|
+| Qwen I=128，M=16384 | 1.583454 | 12.713260 | 0.125x |
+| Qwen I=512，M=16384 | 3.180864 | 22.664948 | 0.140x |
+
+连续读收益远不能抵消 down GEMM 离散写和重排成本，明确不采用。该实验也说明不能只比较 Unpermute 局部耗时，必须把产生连续布局的上游成本计入。
+
+### 25.4 结论
+
+- 保留第 24 节已经验证有效的 MidQ 连续/窄块读取优化。
+- 不对 Q1、GEMM 或 Unpermute 做只会转移离散访问位置的伪优化。
+- Unpermute 的行 gather 是当前 expert-sorted cache3 布局的固有成本；在保持纯 Triton、输出语义和总性能的前提下，本轮两种替代方案均不成立。
+- 本轮没有生产代码变更，因此不重复第 24 节已经通过的 30 项正确性和 25 Shape 全量 benchmark。后续性能工作应继续针对 Route 离散写、Qwen down GEMM 和真正的融合 epilogue，而不是添加无实际作用的 load 连续标注。
+
+
+
+## 26. GEMM1+SwiGLU+quant 真正融合候选
+
+本轮针对第 24 节仍存在的独立 MidQ，尝试两种纯 Triton 融合路径。结论先行：两种路径都能保持数值语义，但性能或 UB 不满足采用条件，生产路径仍保留第 24 节的独立 MidQ 最优实现。
+
+### 26.1 融合的核心约束
+
+per-token dynamic INT8 scale 需要整行所有 I 列的最终 SwiGLU 结果：
+
+```text
+scale[row] = max(abs(cache2[row, 0:I])) / 127
+```
+
+因此，在整行计算完成之前不能生成最终 INT8。现有 `N<=512` 融合 kernel 让整行驻留并直接量化；扩大 I 后会出现 Cbuf 溢出。缩小 M tile 虽能编译，但会显著增加权重重复读取，前面已验证不可行。真正融合必须解决整行统计与 tile 计算之间的矛盾，不能只把 `FUSE_QUANT` 打开。
+
+### 26.2 候选一：down GEMM 加载 BF16 时现场量化
+
+方案为：GEMM1 输出 BF16 和 stats，down GEMM 在 K loop 中把 BF16 activation 转成 INT8，再立即执行 INT8 dot，不再物化 qcache2。另用轻量 kernel 从 stats 生成 scale。
+
+该方案的 C、INT8 和最终输出均可与原路径逐元素一致，但 down GEMM 的每个 N tile 都会重新加载并量化相同 activation。N/BLOCK_N 越大，重复量化越严重，同时 BF16 和 FP32 临时值增加 UB 压力。
+
+| Shape | 独立 MidQ+down (ms) | 最佳 down 内量化 (ms) | 结果 |
+|---|---:|---:|---|
+| Qwen I=512，M=16384 | 3.894240 | 12.416076 | 约 3.19x 回退 |
+| 285B prefill | 11.218636 | 64.578967 | 约 5.76x 回退 |
+| DeepSeek M=256 | 3.168128 | 7.574200 | 约 2.39x 回退 |
+| Mixtral M=512 | 0.891748 | 3.844536 | 约 4.31x 回退 |
+
+所有成功配置的最终输出均逐元素一致，但性能明确不采用。大量 BK=512 或 BM=128 配置还因 UB 溢出无法编译。
+
+### 26.3 候选二：行块负责的 GEMM1 单 kernel 融合
+
+方案为：每个 persistent program 负责一个 M tile 的全部 N tile。program 内维护该 M 行块的 amax 和 NaN 统计，所有 N tile 完成后立即计算 scale，并在同一 kernel 内读取刚写出的 BF16 行块、生成 qcache2。
+
+该设计具有以下特点：
+
+- 不需要整行 Cbuf 常驻，GEMM tile 仍按原大小计算。
+- 不重复执行 GEMM，也不在 down 中重复量化。
+- amax/NaN 直接保存在 program 内，不写读全局 tile stats。
+- BF16 行块刚写完就被量化，理论上可提高缓存命中并与其他行块的 GEMM 重叠。
+- 仍保留 BF16 中转，因此是单 kernel 融合，不是完全消除 BF16 物化。
+
+结果：
+
+| Shape | 独立 GEMM1+MidQ | 行块融合 | 正确性 |
+|---|---:|---:|---|
+| Qwen I=512，M=16384 | 2.900504 ms | BM128/BN128/BK512 需要 3176448 bits UB，超过 1572864 bits | 无法编译 |
+| 285B prefill，BM64 | 17.921552 ms | 28.457895 ms | C、Q、scale 全部逐元素一致 |
+| 285B prefill，BM128/BN64 | 17.921552 ms | 28.880963 ms | C、Q、scale 全部逐元素一致 |
+
+行块负责调度降低了原 grouped GEMM 的 Cube 效率，融合后的量化与统计也增加 UB 生命周期。当前收益不足以抵消这些成本，不采用。
+
+### 26.4 结论与后续边界
+
+- 当前最优仍是第 24 节：285B MidQ 为 4.287920 ms，正式 285B prefill SpeedUp 为 0.900470。
+- down 内量化会因 N tile 重复量化而失败；行块单 kernel 融合会遇到 UB 和 Cube 调度回退。
+- Native 的 `GroupedMatmulSwigluQuantWeightNZ` 是面向该融合专门实现的 CANN 算子，不能据此推断通用 Triton tile 也能无成本达到同样效果。
+- 若继续研究纯 Triton 真正消除 BF16 的方案，需要新的分块 epilogue、跨 tile 行归约或编译器/on-chip 支持，而不是重复本轮两种调度。
+- 本轮没有生产代码变更，不重复第 24 节已经通过的 30 项正确性和 25 Shape 全量 benchmark。实验脚本和日志保留在 `.pytest_cache/bench_down_bf16_quant_fusion*` 与 `.pytest_cache/bench_gmm_rowowner_quant_fusion*`。
+
+
+
+## 27. 独立 MidQ 的除法、NaN 与转换后续实验
+
+在第 24 节独立 MidQ 优化和第 26 节融合候选均未优于独立路径后，本轮继续针对 MidQ 的 Vector 计算成本做实验。三类新方向均未通过性能或正确性门槛，没有修改生产代码。
+
+### 27.1 每行倒数与 Newton 修正
+
+原实现对每个元素执行 `tl.div_rn`。候选改为每行只计算一次精确倒数，再逐元素乘法；第二个候选增加一次 Newton 残差修正。scale 本身不变。
+
+| 场景 | 实现 | 时间 (ms) | 与原 INT8 不一致数量 |
+|---|---|---:|---:|
+| 131072x512，约 6700 万元素 | 原 `tl.div_rn` | 1.286344 | 0 |
+| 同上 | 每行倒数+乘法 | 1.299656 | 16395 |
+| 同上 | 倒数+Newton | 1.448926 | 7613 |
+| 65536x4096，约 2.68 亿元素 | 原 `tl.div_rn` | 4.289924 | 0 |
+| 同上 | 每行倒数+乘法 | 4.295188 | 35756 |
+| 同上 | 倒数+Newton | 5.023882 | 10424 |
+
+乘法版没有性能收益，且会改变部分 INT8 halfway 边界结果；Newton 版更慢且仍不能保持逐元素一致。因此不采用，也不通过放松量化语义换取近似性能。
+
+### 27.2 NaN 归约和 BF16 abs-max
+
+在 K=512 常驻 kernel 上测试：
+
+- 用整数 `has_nan` 归约替代 FP32 `nan_term` 求和。
+- 在 BF16 上完成 abs-max，只把最终 scale 转 FP32。
+
+| 实现 | 时间 (ms) | INT8/scale 检查 |
+|---|---:|---|
+| 原 FP32 NaN 求和和 abs-max | 1.281390 | 基准 |
+| 整数 has_nan | 1.501356 | 零不一致，scale 一致 |
+| 整数 has_nan + BF16 abs-max | 1.525086 | 零不一致，scale 一致 |
+
+两种方案语义正确但性能回退，不采用。该结果说明当前瓶颈不能简单归因于 NaN 求和或 abs-max 的 FP32 转换。
+
+### 27.3 一维 INT8 舍入与存储
+
+参考 FP8 量化，将 quotient、INT8 舍入和输出偏移展平为一维，并尝试更大行块：
+
+| 配置 | 结果 |
+|---|---|
+| 原 16 行二维路径 | 1.280448 ms |
+| 16 行一维转换 | 601.479297 ms，且 58511984 个 INT8 不一致 |
+| 32 行一维转换 | UB 需要 3164672 bits，超过 1572864 bits |
+| 64 行一维转换 | UB 需要 6312448 bits，超过 1572864 bits |
+
+一维路径在当前 Triton Ascend 编译器上出现严重错误和异常耗时，明确不能使用。32/64 行也无法满足 UB 约束。
+
+### 27.4 当前结论
+
+在“纯 Triton、保持 `tl.div_rn` 和全部 NaN/Inf/halfway 语义、禁止 CANN/Ascend C”的约束下，独立 MidQ 经过本轮三类实验后已接近当前实现的局部最优：
+
+- K=512 保留 16 行常驻 magic RNE。
+- K>=4096 stats 保留 4 行 x 512 列、两阶段流水和 magic RNE。
+- K=2048 与无 stats 宽行保留第 24 节的一维路径。
+
+继续重复调 `num_warps`、行块或近似除法没有证据支持。后续性能工作应转向 Qwen down GEMM、Route+Q1，或等待新的编译器精确除法/融合 epilogue 能力；本轮不重复第 24 节已通过的正确性和全量性能测试。实验日志位于 `.pytest_cache/bench_midq_reciprocal_candidates.log`、`.pytest_cache/bench_midq_nan_flat_candidates.log` 和 `.pytest_cache/bench_midq_flat_q_candidates.log`。
+
+
+
+## 28. FlagTree TLE/DSA 指令调研与候选实验
+
+本轮参考 `/workspace/FlagTree` 的 TLE Python API、CommonIR/Ascend 测试和 TensorView benchmark，重新评估此前因编译器能力未采用的方向。当前安装为 Triton/FlagTree 3.5.1，目标接口均存在。
+
+### 28.1 可用能力与当前算子的匹配
+
+| TLE/DSA 能力 | 与本算子的关系 | 本轮结论 |
+|---|---|---|
+| `dsa.alloc/copy/to_tensor` | 显式 UB/L1 buffer 和 DMA | 可作为后续 GEMM/量化 buffer 实验基础 |
+| `dsa.div` | UB 向量除法 | frontend 最终调用普通 `semantic.truediv`，不等价于当前要求的 `tl.div_rn`；第 27 节近似除法已失败，不优先 |
+| `make_gather_scatter_view + tile_load/tile_store` | 多行 gather/scatter DMA | Q1 scatter 可编译且输出一致，但完整 MoE 收益不稳定；Unpermute 组合受 lowering 限制 |
+| `tile_cube_launch/wait` | 显式 L1/L0A/L0B/L0C Cube 计算 | 是后续 GEMM 候选，但需先写独立 grouped matmul 验证，不能未经验证直接替换当前高效 `tl.dot` |
+| `tile_set_flag/wait_flag/pipe_barrier` | Cube/Vector 流水同步 | 可能用于真正的融合 epilogue，当前先解决基础 buffer 和调度正确性 |
+| `extract_slice/insert_slice` | 片上 tile 切分 | 与 TensorView gather 混用时触发当前编译器 `TCoreTypeAttr` 错误 |
+
+FlagTree 的 `matmul_double_buffer.py` 注释还说明，部分相同 shape/dtype buffer 会被 CommonIR 合并，手写 double buffer 可能产生错误结果。因此本轮没有把未验证的显式 Cube 双缓冲直接用于生产 MoE。
+
+### 28.2 Q1 TensorView scatter
+
+候选保持 hidden 连续读取、原 `tl.div_rn` 和 magic RNE，只把 top-k 的多次离散 `tl.store` 合并为一个 `[top_k,K]` TensorView scatter。
+
+非 persistent 结果：
+
+| Shape | 原 Q1 (ms) | TensorView (ms) | 正确性 |
+|---|---:|---:|---|
+| M=1036/H=2048 | 0.175026 | 0.143226 | Q/scale 全一致 |
+| M=16384/H=2048 | 0.871536 | 1.347792 | Q/scale 全一致 |
+| M=8192/H=4096 | 0.850554 | 1.312588 | Q/scale 全一致 |
+
+persistent TensorView 结果：
+
+| Shape | 原 Q1 (ms) | persistent TensorView (ms) |
+|---|---:|---:|
+| M=1036/H=2048 | 0.165456 | 0.161216 |
+| M=16384/H=2048 | 0.865322 | 1.353376 |
+| M=8192/H=4096 | 0.849324 | 1.311490 |
+
+小 M 的孤立测试有收益，因此曾实现仅 `M<4096、H<=2048` 的 fast path，并通过 `FLAGGEMS_ASCEND_TENSORVIEW_STRICT=1` 下 14 项测试。但完整 MoE Profile 中两个 M=1036 Shape 的 TensorView Q1 都约为 0.099 ms，Route+Q1 比原路径增加约 0.030 ms。相同输入完整 MoE A/B 又表现为 I=128 快约 2.8%、I=512 慢约 2.0%，收益不稳定，已撤回该 fast path。
+
+结论：孤立 kernel 的 DMA scatter 收益不能替代完整 MoE 验收。当前真实 expert-sorted inverse 分布、后续 GEMM 和缓存状态都会改变结果。
+
+### 28.3 Unpermute TensorView gather
+
+尝试三种方式：
+
+1. 批量 `tile_load` 后用 `dsa.extract_slice` 按原 top-k 顺序累加。
+2. 每个 top-k 行单独 `tile_load`，保持原累加顺序。
+3. 批量 `tile_load` 后用标准 `tl.gather` 取行，再按原顺序累加。
+
+三者均在当前 FlagTree/CANN lowering 中报 `expected mlir::hivm::TCoreTypeAttr`，未进入设备执行。没有通过 `tl.sum` 改变累加顺序来绕过，因为第 25 节已证明那会破坏逐元素一致性。Unpermute 保持第 19 节实现。
+
+### 28.4 当前结论与后续 TLE 使用边界
+
+- 本轮没有生产代码变更，当前最优仍是第 24 节的 MidQ 实现及其全量性能结果。
+- TensorView 不是所有离散访问的免费替代品，必须同时检查真实路由分布、完整 MoE 和跨阶段缓存影响。
+- `dsa.div` 不能视为 `tl.div_rn` 的直接加速替代品。
+- 后续若继续 TLE，应从独立 grouped INT8 GEMM 开始验证 `tile_cube_launch/wait`、L1/L0 buffer 和同步，再考虑接入 MoE；不要在当前高效 GEMM 上一次性混合改写 Cube、量化 epilogue 和调度。
+- 实验脚本位于 `.pytest_cache/bench_q1_tensorview_*` 和 `.pytest_cache/bench_unsort_tensorview_*`，完整 Q1 Profile 位于 `.pytest_cache/ascend_int8_q1_tensorview_profile/`。
+
+
+
+## 29. 当前最终代码的全量 Profile 差异
+
+在第 28 节 TLE 实验全部撤回后，重新对当前最终代码采集完整 25 Shape、Native/FlagGems 共 50 份 Profile。口径仍为同输入、两边各预热 2 次、Profiler 内执行 5 次、Level1 PipeUtilization。原始数据位于 `.pytest_cache/ascend_int8_distribution/`，MidQ 优化前的全量数据备份在 `.pytest_cache/ascend_int8_distribution_pre_midq/`。
+
+### 29.1 总体结果
+
+| 指标 | MidQ 优化前全量 Profile | 当前全量 Profile |
+|---|---:|---:|
+| Native 总设备时间 | 82.199540 ms | 82.576620 ms |
+| FlagGems 总设备时间 | 106.934924 ms | **102.169112 ms** |
+| FlagGems-Native 总差距 | 24.735384 ms | **19.592492 ms** |
+| 逐 Shape SpeedUp 几何平均 | 0.792939 | **0.806769** |
+| 逐 Shape SpeedUp 算术平均 | 0.803969 | **0.819002** |
+
+当前 FlagGems 总时间相对 MidQ 优化前下降 4.46%，总差距缩小约 20.79%。最新正式 `--mode kernel` 的几何/算术平均为 0.804093/0.814763，与本轮 Profile 的 0.806769/0.819002 一致，绝对差异来自测量方法和跨进程输入波动。
+
+### 29.2 当前全量阶段差距
+
+| 阶段 | Native Total | 当前 Gems Total | Gems-Native | 当前总差距贡献 |
+|---|---:|---:|---:|---:|
+| Route+Q1 | 4.742012 | 10.620224 | +5.878212 | 30.00% |
+| GEMM1 | 48.453812 | 49.170812 | +0.717000 | 3.66% |
+| MidQ | 0.144704 | 8.258172 | +8.113468 | 41.41% |
+| GEMM2 | 24.162916 | 30.248920 | +6.086004 | 31.06% |
+| Unpermute | 4.084376 | 3.870984 | -0.213392 | -1.09% |
+| Other | 0.988800 | 0 | -0.988800 | -5.05% |
+| Total | 82.576620 | 102.169112 | +19.592492 | 100% |
+
+MidQ 总量从优化前的 13.250000 ms 降为 8.258172 ms，下降 37.67%。GEMM1 总量只比 Native 多 0.717000 ms，已经不是全局主要差距；当前差距基本由 MidQ、GEMM2 和 Route+Q1 三项构成。Unpermute 总量仍略快于 Native。
+
+### 29.3 当前家族差异
+
+家族 SpeedUp 为家族内全部 Shape 求和后的 Native/FlagGems，不是逐 Shape 几何平均。
+
+| Family | Native Total | Gems Total | 家族 SpeedUp | Gems 主要阶段占比 |
+|---|---:|---:|---:|---|
+| Mixtral | 6.861452 | 9.140976 | 0.750626 | GEMM1 55.1%、GEMM2 33.3%、MidQ 6.6% |
+| DeepSeek | 26.079144 | 32.291724 | 0.807611 | GEMM1 66.4%、GEMM2 30.9% |
+| Qwen I=128 | 11.438788 | 12.127696 | 0.943195 | Route+Q1 34.3%、GEMM1 29.5%、GEMM2 23.1% |
+| Qwen I=512 | 13.594896 | 21.469048 | 0.633232 | GEMM2 34.2%、Route+Q1 19.9%、GEMM1 24.3%、MidQ 14.6% |
+| 285B | 24.602340 | 27.139668 | 0.906509 | GEMM1 51.3%、GEMM2 26.2%、MidQ 15.8% |
+
+逐 Shape Profile 中，285B prefill 为 0.903424、285B decode 为 1.146671、DeepSeek M=1 为 1.033799、Qwen I=128 M=16384 为 0.950279。Qwen I=512 仍最弱，M=1036 和 M=16384 分别为 0.609802 和 0.620560。
+
+### 29.4 代表 Shape 的当前剩余差距
+
+| Shape | 当前总差距 | 主要正向差距 | 已反超阶段 |
+|---|---:|---|---|
+| Mixtral M=512 | 0.335660 ms | MidQ +0.207204、GEMM2 +0.088268、Route +0.080864 | GEMM1 -0.035460 |
+| DeepSeek M=256 | 2.105812 ms | GEMM1 +1.376148、GEMM2 +0.515488、MidQ +0.108684、Route +0.108984 | Other -0.046176 |
+| Qwen I=128 M=16384 | 0.225968 ms | Route+Q1 +0.917144 | GEMM1 -0.190972、GEMM2 -0.383740、Unpermute -0.061896 |
+| Qwen I=512 M=16384 | 2.979036 ms | MidQ +1.288184、GEMM2 +1.218880、Route+Q1 +0.974608 | GEMM1 -0.376236、Unpermute -0.072760 |
+| 285B prefill | 2.587812 ms | MidQ +4.290828、Route+Q1 +0.761728、GEMM2 +0.360840 | GEMM1 -2.742900、Unpermute -0.027348 |
+
+当前优化优先级没有改变：Qwen I=512 的 MidQ/down GEMM/Route、DeepSeek grouped GEMM、285B 的独立 MidQ，以及 Qwen I=128 的路由离散写。TLE 实验没有改变这些生产路径和瓶颈结论。50 份 Profile 的阶段和均与各自总设备时间一致。
+
+
+
+## 30. GEMM1+MidQ 合并归因分析
+
+Native 的 `GroupedMatmulSwigluQuantWeightNZ` 已包含中间量化，因此第 29 节单列的 GEMM1 差距不能代表完整第一阶段。公平的端到端比较应是 `GEMM1+MidQ`，同时还应拆解 FlagGems 纯 GEMM1 是否已经落后。
+
+### 30.1 全部 Shape 合并结果
+
+| 口径 | Native | FlagGems | 差距 |
+|---|---:|---:|---:|
+| GEMM1+MidQ | 48.598516 ms | 57.428984 ms | **+8.830468 ms** |
+| 其中纯 GEMM1 | 48.453812 ms | 49.170812 ms | +0.717000 ms |
+| 其中 MidQ | 0.144704 ms | 8.258172 ms | +8.113468 ms |
+
+第一阶段合计差距占当前总差距的 **45.07%**，仍是最大阶段。但纯 GEMM1 总量只慢 0.717000 ms，不能把全部第一阶段差距都归因于 GEMM tile 或 Cube 计算。
+
+### 30.2 家族合并与纯 GEMM 拆解
+
+| Family | Native G1+MidQ | Gems G1+MidQ | 合并差距 | 纯 GEMM1 差距 | 归因 |
+|---|---:|---:|---:|---:|---|
+| Mixtral | 4.495392 | 5.641184 | +1.145792 | +0.688328 | GEMM1 与 MidQ 都有问题，纯 GEMM 约占合并差距 60% |
+| DeepSeek | 17.092660 | 21.666312 | +4.573652 | +4.348836 | **主要是纯 GEMM1，约占合并差距 95%** |
+| Qwen I=128 | 4.173568 | 3.572368 | -0.601200 | -0.601200 | 两边均融合，FlagGems 已更快 |
+| Qwen I=512 | 6.164560 | 8.337876 | +2.173316 | **-0.958068** | 纯 GEMM1 更快，差距来自独立 MidQ |
+| 285B | 16.672336 | 18.211244 | +1.538908 | **-2.760896** | 纯 GEMM1 明显更快，差距来自独立 MidQ |
+
+### 30.3 代表 Shape 证据
+
+| Shape | Native G1+MidQ | Gems G1+MidQ | 合并差距 | 纯 GEMM1 差距与 MAC | 判断 |
+|---|---:|---:|---:|---|---|
+| Mixtral M=512 | 1.163068 | 1.334812 | +0.171744 | -0.035460；0.665 vs 0.476 | 该大 Shape 主要是 MidQ；家族内其他 M 仍有 GEMM 问题 |
+| DeepSeek M=256 | 4.986104 | 6.470936 | +1.484832 | +1.376148；0.121 vs 0.151 | **纯 GEMM1 是主瓶颈** |
+| Qwen I=128 M=16384 | 1.502624 | 1.311652 | -0.190972 | -0.190972；0.298 vs 0.226 | 已反超 |
+| Qwen I=512 M=16384 | 2.021168 | 2.933116 | +0.911948 | -0.376236；0.718 vs 0.561 | 纯 GEMM1 更快，MidQ 是差距 |
+| 285B prefill | 16.452368 | 18.000296 | +1.547928 | -2.742900；0.776 vs 0.545 | 纯 GEMM1 明显更快，MidQ 是差距 |
+
+Native 融合 kernel 的 MAC ratio 会被其内部量化 epilogue 稀释，不能只凭 Native MAC 较低就判断其 GEMM 效率低；需要同时看合并耗时和 FlagGems 纯 GEMM 的独立数据。
+
+### 30.4 修正后的优化解释
+
+- **DeepSeek：确实仍是 GEMM1 问题。** M=256 的纯 GEMM1 慢 1.376148 ms，占其第一阶段合并差距约 92.7%；应继续研究小 M/group 的 grouped 调度、权重读取和 Cube 流水。
+- **Mixtral：按 M 分型。** 家族纯 GEMM1 有差距，但 M=512 已略快，不能统一调大块；应分析中小 M 的 tile 和 MidQ。
+- **Qwen I=512、285B：不是纯 GEMM1 落后。** 两者纯 GEMM1 分别快 0.958068/2.760896 ms，独立 MidQ 才造成第一阶段落后，继续统一调 GEMM1 tile 很可能回退。
+- **Qwen I=128：第一阶段已反超。** 当前主要差距仍是 Route+Q1。
+
+因此，第 29 节“GEMM1 总量接近”只适用于全局纯 kernel 汇总，不能替代分家族判断。后续应优先处理 DeepSeek/Mixtral 中小 M 的 GEMM，而不是继续调整 Qwen I=512 和 285B 的 GEMM1。
+
+
+
+## 31. GEMM 定向调参与 TLE GEMM 尝试
+
+第 30 节合并归因表明，DeepSeek 纯 GEMM 仍有差距，Qwen I=512 主要是 down GEMM 和 MidQ。本轮按家族分别优化，不再统一修改所有 GEMM tile。
+
+### 31.1 普通 Triton 配置筛选
+
+Qwen I=512 down 当前配置为 BM128/BN256/BK128 且不启用 pipeline。独立测试结果：
+
+| 配置 | 时间 (ms) | 输出 |
+|---|---:|---|
+| BM128/BN256/BK128，无 pipeline | 1.970128 | 与原结果一致 |
+| BM128/BN256/BK128，pipeline | 1.845696 | 一致 |
+| BM128/BN256/BK256，无 pipeline | 1.377456 | 一致 |
+| BM128/BN256/BK256，pipeline | 1.299152 | 一致 |
+| **BM128/BN256/BK512，pipeline** | **1.216200** | **一致** |
+| BM64/BN256/BK512，pipeline | 1.405880 | 一致 |
+
+因此只修改 down host：K>=512 时使用 BLOCK_K=512，并启用 `multibuffer=True、unit_flag=True、sync_solver=False`。GEMM1 和其他 K 分支不变。
+
+DeepSeek down 的 BM32 只有约 0.5% 波动，BN512/BK256/BK1024 等均回退，不采用。DeepSeek G1 保持 BM16/BN128/BK512：BN256、BN512、BK256、BK1024 和 BM32 都没有稳定收益，部分配置 Cbuf 溢出。
+
+### 31.2 TLE GEMM 候选与限制
+
+针对 DeepSeek 小 expert 的 TensorView DMA 路径做了以下设计和排错：
+
+- 不用无尾行 mask 的 `dsa.copy`，避免小 expert 越界。
+- 初版 `make_partition_view(A + group_start)` 被拒绝，因为 TensorView base pointer 不能带偏移。
+- 改为完整 A 的 gather-scatter view 和完整 `[E,2I,H]` B partition view，通过索引选择 expert/tile。
+- `constexpr SPACE` 不能作为 `tile_load` 的内存空间参数，固定为 UB。
+- 三维 expert tile 需要 reshape 后才能进入 `tl.dot`。
+
+最终 `tile_load + tl.dot` 仍在 BiShengIR lowering 中报 `expected mlir::hivm::TCoreTypeAttr`，没有进入设备执行。未保留 TLE GEMM 生产路径，也没有用 padded expert 布局继续增加额外重排成本。本轮正式收益全部来自普通 Triton down 配置。
+
+### 31.3 正确性与正式全量 benchmark
+
+完整功能组合为 **30 passed**，生产路径无 Torch compute fallback 检查为 0 violations，Python 语法和 `git diff --check` 通过。
+
+```bash
+PYTHONPATH="src:$PYTHONPATH" ASCEND_RT_VISIBLE_DEVICES=2 \
+pytest --confcutdir=benchmark -q -s benchmark/test_fused_moe_int8.py \
+  --mode kernel --record json \
+  --output .pytest_cache/fused_moe_int8_25_kernel_gemm_targeted.json
+# 1 passed in 308.80s，25 Shape 全部 SUCCESS
+```
+
+Qwen I=512 正式结果：
+
+| Shape | 本轮 Native | 上轮 Gems | 本轮 Gems | 上轮 SpeedUp | 本轮 SpeedUp | Gems 延迟变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| M=1036 | 0.894769 | 1.435717 | 1.231019 | 0.615022 | 0.726852 | -14.26% |
+| M=4435 | 1.892151 | 2.913679 | 2.508003 | 0.657766 | 0.754445 | -13.92% |
+| M=4108 | 1.785797 | 2.681484 | 2.346995 | 0.675558 | 0.760886 | -12.47% |
+| M=13422 | 4.114452 | 6.599591 | 5.839849 | 0.625516 | 0.704548 | -11.51% |
+| M=16384 | 4.886433 | 7.788995 | 6.839728 | 0.626685 | 0.714419 | -12.19% |
+
+- Qwen I=512 几何平均 SpeedUp：**0.639709 -> 0.731899**。
+- Qwen 10 Shape 几何平均 SpeedUp：0.773285 -> **0.823436**，算术平均为 0.829871。
+- 全量 25 Shape 几何平均 SpeedUp：0.804093 -> **0.829100**，算术平均：0.814763 -> **0.836199**。
+
+### 31.4 down kernel Profile
+
+对 Qwen I=512 五个 Shape 重新采集双边 Profile，原始数据位于 `.pytest_cache/ascend_int8_gemm_targeted_profile/`。
+
+| Shape | 原 down (ms) | 本轮 down (ms) | down 降幅 | 本轮总时间 (ms) | Profile SpeedUp |
+|---|---:|---:|---:|---:|---:|
+| M=1036 | 0.565844 | 0.374452 | 33.82% | 1.243096 | 0.726209 |
+| M=4435 | 1.078836 | 0.674272 | 37.50% | 2.520196 | 0.762161 |
+| M=4108 | 0.941032 | 0.616180 | 34.52% | 2.369436 | 0.758224 |
+| M=13422 | 2.156800 | 1.389120 | 35.59% | 5.829044 | 0.713172 |
+| M=16384 | 2.591484 | 1.673312 | 35.43% | 6.952552 | 0.718485 |
+
+M=16384 的 down MAC ratio 从约 0.288 提升到 0.379，Native 约为 0.408。down 已明显缩小差距，但尚未完全追平；Qwen I=512 当前剩余主要瓶颈转为 MidQ、Route+Q1 和 down 的较小剩余差距。

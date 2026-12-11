@@ -920,7 +920,8 @@ def test_fused_moe_int8_ascend_dynamic_quant_scatter(config, special_values):
     [
         ((65, 512), False),
         ((17, 512), True),
-        ((65, 4096), False),
+        ((17, 2048), True),
+        ((65, 4096), True),
         ((6, 5136), True),
         ((6, 14336), True),
     ],
@@ -942,8 +943,16 @@ def test_fused_moe_int8_ascend_quant_tile_stats(config, special_values):
         hidden[3, 0] = float("nan")
         hidden[4].zero_()
         hidden[4, 0] = -0.0
+        halfways = torch.tensor(
+            [-128.0]
+            + [i + 0.5 for i in range(-128, 127)]
+            + [-0.5, 0.5, 127.0],
+            device=device,
+            dtype=hidden.dtype,
+        )
+        hidden[5].zero_()
         hidden[5, 0] = 127.0
-        hidden[5, 1] = -127.5
+        hidden[5, 1 : 1 + halfways.numel()] = halfways
 
     num_tiles = (columns + 127) // 128
     tile_amax = torch.empty(rows, num_tiles, device=device, dtype=torch.float32)
@@ -955,10 +964,23 @@ def test_fused_moe_int8_ascend_quant_tile_stats(config, special_values):
 
     expected_q, expected_scale = _quantize_int8(hidden)
     result_q, result_scale = _quantize_int8(hidden, tile_amax, tile_nan)
+    float_hidden = hidden.float()
+    eps = torch.tensor(1e-10, device=device, dtype=hidden.dtype).float()
+    amax = float_hidden.abs().amax(dim=1).maximum(eps)
+    amax = torch.where(float_hidden.isnan().any(dim=1), float("nan"), amax)
+    reference_scales = (amax * (1.0 / 127.0))[:, None]
+    quotient = float_hidden / reference_scales
+    reference_q = torch.where(
+        quotient.isnan(), 0.0, quotient.round().clamp(-128, 127)
+    ).to(torch.int8)
     torch_device_fn.synchronize()
-    assert torch.equal(result_q, expected_q)
+    assert torch.equal(expected_q, reference_q)
+    assert torch.equal(result_q, reference_q)
     torch.testing.assert_close(
         result_scale, expected_scale, rtol=0, atol=0, equal_nan=True
+    )
+    torch.testing.assert_close(
+        expected_scale, reference_scales, rtol=1e-3, atol=0, equal_nan=True
     )
 
 
