@@ -381,6 +381,7 @@ def thead_int8_moe_op(
     )
 
 
+_ASCEND_FUSED_GMM_MAX_N = 10240
 _ASCEND_CACHE = {
     "key": None,
     "layer": None,
@@ -467,10 +468,13 @@ def _build_ascend_int8_layer(
         def supports_fused_activation(self, activation):
             return self.use_fusion and super().supports_fused_activation(activation)
 
-    # The single-rank AllGather path does not use the constructor's MC2 metadata.
+    # __init__ requires an initialized MC2 process group, which a standalone
+    # single-rank benchmark does not have. Initialize only the attributes used
+    # by this AllGather adapter.
     method = AscendW8A8DynamicMethod.__new__(AscendW8A8DynamicMethod)
-    # Current CANN rejects fused A8W8 GMM+SwiGLU when N exceeds 10240.
-    method.use_fusion = w1.shape[1] <= 10240
+    # Observed with CANN 9.2.1 and torch_npu 2.10.0.post7 on Ascend 910B4;
+    # this is a software-stack limit, not a universal Ascend hardware limit.
+    method.use_fusion = w1.shape[1] <= _ASCEND_FUSED_GMM_MAX_N
     method.dynamic_eplb = False
     method.use_expert_weight_list = False
     method.in_dtype = dtype
@@ -548,17 +552,25 @@ def ascend_int8_moe_op(
     method = _ASCEND_CACHE["method"]
     ctx = _ASCEND_CACHE["ctx"]
     with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(None, ctx):
-        _EXTRA_CTX.moe_comm_type = MoECommType.ALLGATHER
-        _EXTRA_CTX.moe_comm_method = _ASCEND_CACHE["comm"]
-        _EXTRA_CTX.use_mega_moe = False
-        result = method.apply(
-            layer=experts,
-            x=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            shared_experts=None,
-            shared_experts_input=None,
-        )
+        old_comm_type = _EXTRA_CTX.moe_comm_type
+        old_comm_method = _EXTRA_CTX.moe_comm_method
+        old_use_mega_moe = _EXTRA_CTX.use_mega_moe
+        try:
+            _EXTRA_CTX.moe_comm_type = MoECommType.ALLGATHER
+            _EXTRA_CTX.moe_comm_method = _ASCEND_CACHE["comm"]
+            _EXTRA_CTX.use_mega_moe = False
+            result = method.apply(
+                layer=experts,
+                x=hidden_states,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=None,
+                shared_experts_input=None,
+            )
+        finally:
+            _EXTRA_CTX.moe_comm_type = old_comm_type
+            _EXTRA_CTX.moe_comm_method = old_comm_method
+            _EXTRA_CTX.use_mega_moe = old_use_mega_moe
     return getattr(result, "routed_out", result)
 
 
@@ -703,6 +715,11 @@ class FusedMoEINT8Benchmark(base.Benchmark):
             * 0.01
             + 0.001
         )
+        if VENDOR == "ascend":
+            # The production layer stores scales in the model dtype. Give both
+            # implementations the same values after that rounding.
+            w1_scale = w1_scale.to(dtype).to(torch.float32)
+            w2_scale = w2_scale.to(dtype).to(torch.float32)
 
         # Routing
         gating = torch.randn(

@@ -1806,6 +1806,50 @@ def _fused_experts_impl(
             compute_type,
         )
 
+    if (
+        use_int8_w8a8
+        and not use_fp8_w8a8
+        and not use_int8_w8a16
+        and not use_int4_w4a16
+        and ocp_mx_scheme is None
+        and per_channel_quant
+        and block_shape is None
+        and expert_map is None
+        and global_num_experts in (-1, w1.shape[0])
+        and w1_bias is None
+        and w2_bias is None
+        and w1_zp is None
+        and w2_zp is None
+        and a1_scale is None
+        and a2_scale is None
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and w1.dtype == torch.int8
+        and w2.dtype == torch.int8
+        and w1_scale is not None
+        and w2_scale is not None
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and w1_scale.is_contiguous()
+        and w2_scale.is_contiguous()
+        and topk_weights.is_contiguous()
+        and topk_ids.is_contiguous()
+        and topk_ids.shape[1] > 0
+    ):
+        from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
+            fused_experts_int8,
+        )
+
+        return fused_experts_int8(
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            inplace,
+            w1_scale,
+            w2_scale,
+        )
+
     num_tokens = hidden_states.size(0)
     E, N, _ = w1.size()
     K = w2.size(1)
