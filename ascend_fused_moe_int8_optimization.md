@@ -2062,3 +2062,36 @@ M=16384 的 down MAC ratio 从约 0.288 提升到 0.379，Native 约为 0.408。
 3. 继续保留当前普通 Triton 最优实现，不把 `use_bytecode=False`、scope 或未验证 staging 当成修复。
 
 远程提交 `0aa5afb` 保留已验证的 MidQ 和 down GEMM 优化，不受这些 TLE 实验影响。相关最小实验位于 `.pytest_cache/test_tle_view_minimal.py` 和 `.pytest_cache/test_dsa_copy_boundary.py`。
+
+## 33. 下一轮优化方向
+
+以 `ccf181d0` 为分析基线，优先优化 Qwen 的 Route+Q1 和 DeepSeek 的小 expert GEMM1。Qwen I=512 与 285B prefill 的中间量化继续验证片上融合。第 31.3 节是最新正式 benchmark，25 个 Shape 的 SpeedUp 几何平均为 **0.829100**。第 29～30 节的全量 Profile 早于第 31 节的 down GEMM 调优，Qwen I=512 的 down 耗时以第 31.4 节的定向 Profile 为准。SpeedUp 仍按 Native 延迟除以 FlagGems 延迟计算。
+
+| 场景 | 剩余差距 | 下一轮重点 |
+|---|---|---|
+| Qwen I=128，M=16384 | 总差距 0.226 ms，Route+Q1 慢 0.917 ms（第 29.4 节） | 优先改善 inverse 构造，覆盖 I=128 和 I=512 共用的路由路径 |
+| Qwen I=512，M=16384 | 正式结果为 6.840 ms 对 Native 4.886 ms，down 已从 2.591 ms 降到 1.673 ms（第 31 节） | 同时改善 Route+Q1 和 MidQ。达到 0.90x 需节省约 1.41 ms，超过此前约 1.29 ms 的完整 MidQ 耗时 |
+| DeepSeek M=256 | GEMM1+MidQ 慢 1.485 ms，其中 FlagGems GEMM1 与 Native 融合 kernel 相差 1.376 ms（第 30.3 节） | 先降低小 expert 的调度成本，再根据访存计数决定是否改权重布局 |
+| 285B prefill | 独立 MidQ 约 4.29 ms，W2 差距约 0.36 ms（第 29.4 节） | 优先验证融合量化，降低 W2 布局和流水改造的优先级 |
+
+### 33.1 Qwen Route+Q1
+
+- 先测试 `_moe_align_inverse_chunkscatter_kernel` 的连续写候选。沿用现有 expert 排序及分段 rank 计算，在片上按原始 lane 顺序还原 destination，再连续写入 inverse。一个候选是在 256 项 chunk 内对 `(local_id, sorted_lane)` 排序，再通过 `sorted_lane` gather 已算好的 destination。两个索引各占 8 位，组合键能在 FP32 中精确表示。
+- CPU 模拟已覆盖均匀、偏斜、单 expert 和非整除 chunk 共 42 组输入，inverse 与稳定排序参考逐项一致。上卡时分别比较 chunkscatter、Route+Q1 和完整 MoE 的设备时间，判断额外排序与 gather 能否抵消离散写成本。首测 Qwen I=128/I=512 的 M=1036 和 M=16384。
+- 第 22.1 节的原子计数方案出现过重复 destination。第 28.2 节的 TensorView 试验作用在 Q1 的激活 scatter，已经在大 M 上回退。本轮候选只调整 inverse 元数据的写入顺序。 [inverse 实现](src/flaggems_vllm/runtime/backend/_ascend/ops/fused_moe_int8.py#L752)
+
+### 33.2 DeepSeek 小 expert GEMM1
+
+- 在现有纯 Triton GEMM 中，先为 `num_m_tiles == 1` 增加专用 tile 映射。该分支可取 `tile_m=0`、`tile_n=组内线性任务号`，省去通用映射的动态除模与 gcd 循环。CPU 检查覆盖了 1～512 个 N tile 的全部任务号。上卡先测 M=1、16、256，固定 GEMM tile 和流水参数以隔离调度收益。
+- 对短 decode 单独试验紧凑的活跃 expert 表，表项包含 expert id、起始行和行数。记录构表与 GEMM 的合计耗时。M=256 时活跃 expert 通常接近总数，优先用 GM 读取量、L2 命中和 Cube 流水计数区分调度与权重搬运成本。 [GEMM1 实现](src/flaggems_vllm/runtime/backend/_ascend/ops/fused_moe_int8.py#L248) · [tile 映射](src/flaggems_vllm/runtime/backend/_ascend/ops/grouped_matmul.py#L38)
+
+### 33.3 Qwen I=512 与 285B 的片上量化
+
+- 在 Qwen I=512 上做最小混合 Cube/AIV 原型。Cube 按 N tile 计算 gate/up，AIV 在 UB 内分批收齐同一行块的 SwiGLU 结果，按存储精度舍入后计算全行 amax，并按当前 NaN、Inf 和 halfway 语义生成 INT8 与 scale。验证同步、UB 生命周期和 GEMM1+MidQ 总耗时后，再评估 285B 的行块大小。
+- 第 22.2 和第 26 节已覆盖全行大 tile、行块写回 BF16 再读以及 W2 内重复量化。第 32 节已将 TensorView lowering 问题复现到最小用例。先从已通过独立测试的 `dsa.copy → L1 → tl.dot` 起步，并验证 Cube/AIV 间的片上交接。 [当前 MidQ 分发](src/flaggems_vllm/runtime/backend/_ascend/ops/fused_moe_int8.py#L1598) · [FlagTree DSA 文档](https://docs.flagos.io/projects/FlagTree/en/latest/user_guide/use-tle-struct.html)
+
+### 33.4 验证口径
+
+- 对基线和候选固定权重、激活、scale、`topk_ids` 和 `topk_weights`，交替运行 A/B。路由与调度候选同时测试均匀和偏斜路由，并记录活跃 expert 数和每个 expert 的行数分布。
+- 路由候选逐项检查 counts、inverse 与原实现一致。量化候选沿用现有 INT8 和 scale 对拍，并覆盖 BF16/FP16、NaN/Inf、halfway 和尾块。性能以完整 MoE 的设备时间判断，包含新增元数据构造与数据搬运。保留候选前复跑第 24.3 节正确性组合和第 31.3 节的 25 Shape benchmark。
+- 本节时延来自前述设备记录。inverse 和单 M tile 映射已做 CPU 等价性检查，候选的昇腾端性能待测。
