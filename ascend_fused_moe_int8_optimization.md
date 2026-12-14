@@ -2342,3 +2342,72 @@ M=16384、top-k=8 时，BF16 中间张量为 `131072 × 512 × 2 B = 128 MiB`。
 保留 GEMM1 的 BN128，Cube 依次产生四组 gate/up tile。Vector 按小行块在 UB 中汇集经过存储精度舍入的 SwiGLU 结果，收齐 512 列后完成全行 amax、NaN 传播和 INT8 量化。先验证单个行块的交接、同步与 UB 生命周期，再扩展到多 expert，并检查 Cube 等待时间和 GEMM1+MidQ 合计时延。
 
 第 22、26 节已记录全行大 tile 溢出、down 内重复量化和 BF16 写回再读的回退。第 32 节的 TensorView lowering 仍是风险。原型可从已验证的 `dsa.copy → L1 → tl.dot` 起步，先确认 Cube 到 Vector 的交接可编译且数据正确，再考虑 285B 的宽行。
+
+
+
+## 38. 第 37 节 P0/P1 候选的上卡结果
+
+基于远程 `ddd0534` 实测第 37 节候选。远程当时只更新了文档，没有包含链接中的实验脚本；本轮补齐 `tools/bench_ascend_moe_midq.py`，候选在临时目录加载，不通过修改生产文件来做初始 A/B。
+
+### 38.1 P0：MidQ 最后的 INT8 转换
+
+- `saturate`：当前 FlagTree/CANN 上出现 `attempting to parse a byte at the end of the bytecode`，无法编译，不采用。
+- `direct`：RNE 后先转 FP16，再用 `create_fp_to_si` 直接转 INT8。BF16/FP16、尾块、零行、NaN/Inf、负零和全部 halfway 点均与原实现零差异。
+
+独立 MidQ 和完整 MoE 的 A/B 结果：
+
+| 场景 | 独立旧值 (ms) | 独立 direct (ms) | 独立比值 | 完整 MoE 比值 |
+|---|---:|---:|---:|---:|
+| Qwen I=512 | 1.280784 | 1.065367 | **1.202x** | **1.038x** |
+| 285B prefill | 4.291418 | 3.727013 | **1.151x** | **1.023x** |
+| Mixtral M=512 | 0.255463 | 0.225153 | **1.135x** | **1.014x** |
+| DeepSeek M=256 | 0.127059 | 0.128490 | 0.989x | 1.005x |
+
+最终保留 K=512、K>=4096 stats 和非 resident 宽行的 direct 转换；K=2048 保留原转换，避免无收益的独立回退。Q1 persistent 不使用该 direct helper。
+
+### 38.2 P1：宽行 Q1 magic RNE
+
+只把单行 Q1 scatter 的通用 RNE 改为已有 magic RNE，保留两遍读取、尾块和 scatter 顺序：
+
+| 场景 | Q1 旧值 (ms) | Q1 magic (ms) | Q1 比值 | 完整 MoE 比值 |
+|---|---:|---:|---:|---:|
+| Mixtral M=512 | 0.129576 | 0.130320 | 0.994x | 1.003x |
+| 285B prefill | 0.842651 | 0.711187 | **1.185x** | 1.005x |
+| DeepSeek M=256 | 0.128271 | 0.128484 | 0.998x | 0.999x |
+
+仅在 `H=4096 且 num_tokens>=4096` 时启用，其他宽行和小 Shape 保持原实现。该修改与 MidQ direct 是独立路径，最终一起做正式回归。
+
+### 38.3 P1：DeepSeek 权重预排
+
+候选将 W1 预排为 `[E,I/128,H/512,2,128,512]`，使一次 K 迭代的 gate/up 块相邻。未获得可用性能数据：
+
+1. 直接 `tl.load` 路径需要 3176448 bits UB，超过 1572864 bits，无法编译。
+2. 改用 `dsa.copy → L1 → tl.dot` 后，链接时缺少 `_mlir_ciface_copy_ubuf_to_cbuf_1d_int8_t`，无法生成设备 binary。
+
+因此不采用该布局，也不新增权重预处理、额外显存或 padded expert。DeepSeek 小 expert 的后续优化需要另找不依赖该 copy lowering 的路径。
+
+### 38.4 正式正确性与全量性能
+
+整合 direct 和大 M Q1 magic 后，第 34 节正确性组合为 **32 passed**；生产路径无 Torch compute fallback，Python 语法、候选补丁和 `git diff --check` 均通过。
+
+```bash
+PYTHONPATH="src:$PYTHONPATH" ASCEND_RT_VISIBLE_DEVICES=2 \
+pytest --confcutdir=benchmark -q -s benchmark/test_fused_moe_int8.py \
+  --mode kernel --record json \
+  --output .pytest_cache/fused_moe_int8_25_kernel_section37.json
+# 1 passed in 390.73s，25 Shape 全部 SUCCESS
+```
+
+| 指标 | 第 34 节正式结果 | 本轮 |
+|---|---:|---:|
+| 全量 25 Shape 几何平均 | 0.845169 | **0.854223** |
+| 全量 25 Shape 算术平均 | 0.853821 | **0.862044** |
+| Qwen 10 Shape 几何平均 | 0.876731 | **0.885650** |
+| Qwen I=512 几何平均 | 0.764703 | **0.786407** |
+| Mixtral 几何平均 | 0.772990 | **0.789327** |
+| DeepSeek 几何平均 | 0.840955 | 0.835576 |
+| 285B 几何平均 | 0.976200 | **1.004562** |
+
+Qwen I=512 M=16384 的正式 SpeedUp 为 **0.788077**，285B prefill 为 **0.921992**。DeepSeek 的约 0.6% 跨轮变化不是本轮优化的目标，也不据此声称收益。
+
+第 37.6 节片上融合没有与本轮混合，仍需独立 Cube/AIV 原型。当前保留 MidQ direct、Q1 大 M magic 和复现脚本，尚未提交或推送。

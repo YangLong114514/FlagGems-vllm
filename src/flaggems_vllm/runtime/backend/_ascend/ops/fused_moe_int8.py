@@ -50,6 +50,23 @@ def _round_to_int8_even_magic(x):
     return ((x + 12582912.0) - 12582912.0).to(tl.int8)
 
 
+@tl.core.builtin
+def _cast_integral_half_to_int8(value, _semantic=None):
+    dtype = value.type.with_element_ty(tl.int8)
+    handle = _semantic.builder.create_fp_to_si(
+        value.handle, dtype.to_ir(_semantic.builder)
+    )
+    return tl.tensor(handle, dtype)
+
+
+@triton.jit
+def _round_to_int8_even_magic_direct(x):
+    x = tl.where(x == x, x, 0.0)
+    x = tl.minimum(tl.maximum(x, -128.0), 127.0)
+    rounded = (x + 12582912.0) - 12582912.0
+    return _cast_integral_half_to_int8(rounded.to(tl.float16))
+
+
 _PERSISTENT_LAUNCH_LOCK = RLock()
 
 
@@ -574,7 +591,7 @@ def _int8_quantize_rows_resident_magic_kernel(
     amax = tl.maximum(amax, eps) + nan_term
     scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
     tl.store(scales + rows, scale, mask=row_mask)
-    q = _round_to_int8_even_magic(tl.div_rn(xf, scale[:, None]))
+    q = _round_to_int8_even_magic_direct(tl.div_rn(xf, scale[:, None]))
     tl.store(Q + row_offsets[:, None] + offsets[None, :], q, mask=row_mask[:, None])
 
 
@@ -622,7 +639,7 @@ def _int8_quantize_row_flat_magic_kernel(
                 start = K - BLOCK_K
             offsets = columns + start
             x = tl.load(X + row * K + offsets)
-            q = _round_to_int8_even_magic(tl.div_rn(x.to(tl.float32), scale))
+            q = _round_to_int8_even_magic_direct(tl.div_rn(x.to(tl.float32), scale))
             tl.store(Q + row * K + offsets, q)
 
 
@@ -726,7 +743,7 @@ def _int8_quantize_rows_stats_kernel(
             x = tl.load(X + row_offsets[:, None] + offsets[None, :])
         quotient = tl.div_rn(x.to(tl.float32), scale[:, None])
         if K >= 4096:
-            q = _round_to_int8_even_magic(quotient)
+            q = _round_to_int8_even_magic_direct(quotient)
         else:
             q = _round_to_int8_even(quotient)
         if MASK_K or MASK_M:
@@ -947,6 +964,7 @@ def _quantize_scatter_int8_single_kernel(
     STEPS: tl.constexpr,
     MASK_K: tl.constexpr,
     OVERLAP: tl.constexpr,
+    USE_MAGIC: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     base = X + row * K
@@ -984,7 +1002,11 @@ def _quantize_scatter_int8_single_kernel(
             x = tl.load(base + offsets, mask=mask, other=0.0)
         else:
             x = tl.load(base + offsets)
-        q = _round_to_int8_even(tl.div_rn(x.to(tl.float32), scale))
+        quotient = tl.div_rn(x.to(tl.float32), scale)
+        if USE_MAGIC:
+            q = _round_to_int8_even_magic(quotient)
+        else:
+            q = _round_to_int8_even(quotient)
         for index in tl.static_range(top_k):
             destination64 = tl.load(inverse_permutation + flat_id + index).to(tl.int64)
             if MASK_K:
@@ -1451,6 +1473,7 @@ def _gather_quantize_int8(
             STEPS=steps,
             MASK_K=mask_k,
             OVERLAP=overlap,
+            USE_MAGIC=hidden_size == 4096 and num_tokens >= 4096,
             num_warps=2 if hidden_size == 4096 else 4,
         )
     else:
