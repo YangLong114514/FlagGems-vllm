@@ -1634,6 +1634,9 @@ def _gather_quantize_int8(
         block_k = 4096
         steps = 1
         overlap = False
+    elif hidden_size == 7168 and top_k == 8:
+        # One masked vector saves six extra passes over the routing indices.
+        block_k, steps, mask_k = 8192, 1, True
     if hidden_size <= 2048 and row_tile == 1:
         vector_cores = _vector_core_count(hidden.device.index)
         workers = (
@@ -1666,7 +1669,7 @@ def _gather_quantize_int8(
             STEPS=steps,
             MASK_K=mask_k,
             OVERLAP=overlap,
-            USE_MAGIC=hidden_size == 4096 and num_tokens >= 4096,
+            USE_MAGIC=hidden_size == 4096 or (hidden_size == 7168 and top_k == 8),
             num_warps=2 if hidden_size == 4096 else 4,
         )
     else:
@@ -1693,18 +1696,24 @@ def _gemm_config(m, n, k, groups):
     average_group_m = (m + groups - 1) // groups
     # Allow for uneven routing near a tile boundary. An extra M tile
     # reloads both large expert panels even for a single overflow row.
-    if groups == 8 and min(n, k) >= 4096 and max(n, k) >= 8192:
-        if 8 < average_group_m <= 32:
-            average_group_m += (average_group_m + 7) // 8
+    large_experts = groups == 8 and min(n, k) >= 4096 and max(n, k) >= 8192
+    if large_experts and 8 < average_group_m <= 32:
+        average_group_m += (average_group_m + 7) // 8
     if average_group_m <= 16:
         block_m = 16
     elif average_group_m <= 32:
         block_m = 32
+    elif large_experts and 60 <= average_group_m <= 80:
+        # Leave headroom for imbalanced routing without padding to 128 rows.
+        block_m = 96
     elif average_group_m <= 64:
         block_m = 64
     else:
         block_m = 128
     block_n = max(16, min(128, triton.next_power_of_2(n)))
+    if groups == 256 and n == 2048 and k == 7168 and 32 <= m <= 16 * groups:
+        # A larger gate/up panel saves A reloads while M fits a 16-row tile.
+        block_n = 192
     block_k = 512 if k >= 1024 else max(32, min(128, triton.next_power_of_2(k)))
     return block_m, block_n, block_k
 
@@ -1889,6 +1898,13 @@ def _grouped_matmul_silu_quant_int8(
 
 def _quant_tile_config(rows, columns, narrow_stats=False):
     if narrow_stats:
+        # Limit the live tile to 16K elements. Smaller batches need
+        # enough programs to keep the vector cores busy.
+        if columns in (4096, 14336) and rows >= 128:
+            block_k = 1024 if rows >= 512 else 2048
+            row_tile = 16 if rows >= 512 else (8 if rows >= 256 else 4)
+            steps = columns // block_k
+            return block_k, steps, False, False, row_tile, rows % row_tile != 0
         block_k = 512
         steps = triton.cdiv(columns, block_k)
         mask_k = False
@@ -1915,14 +1931,16 @@ def _quantize_int8(x, tile_amax=None, tile_nan=None):
     scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
     if rows == 0:
         return quantized, scale
-    if columns == 512 and not use_stats:
-        _int8_quantize_rows_resident_magic_kernel[(triton.cdiv(rows, 32),)](
+    if not use_stats and (columns == 512 or (columns == 2048 and rows >= 128)):
+        # Keep up to 16K values resident, with one scale per row.
+        row_tile = 16384 // columns
+        _int8_quantize_rows_resident_magic_kernel[(triton.cdiv(rows, row_tile),)](
             x,
             quantized,
             scale,
             rows,
             K=columns,
-            ROWS=32,
+            ROWS=row_tile,
             BLOCK_K=columns,
             num_warps=4,
         )
