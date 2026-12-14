@@ -16,7 +16,9 @@ import argparse
 import difflib
 import importlib.util
 import statistics
+import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -51,7 +53,21 @@ def candidate_source(variant):
     else:
         raise ValueError(variant)
     marker = "\n\n_PERSISTENT_LAUNCH_LOCK = RLock()\n"
-    helper = f'''
+    helper = f"""
+
+
+@triton.jit
+def _round_to_int8_even_magic_variant(x):
+    x = tl.where(x == x, x, 0.0)
+    x = tl.minimum(tl.maximum(x, -128.0), 127.0)
+    rounded = (x + 12582912.0) - 12582912.0
+    {conversion}
+"""
+    if marker not in source:
+        raise RuntimeError("Expected the Ascend persistent launch marker")
+    if variant == "direct" and "def _cast_integral_half_to_int8(" not in source:
+        # Allow replay on the pre-direct kernel without shadowing the production helper.
+        helper = """
 
 
 @tl.core.builtin
@@ -61,15 +77,7 @@ def _cast_integral_half_to_int8(value, _semantic=None):
         value.handle, dtype.to_ir(_semantic.builder)
     )
     return tl.tensor(handle, dtype)
-
-
-@triton.jit
-def _round_to_int8_even_magic_variant(x):
-    x = tl.where(x == x, x, 0.0)
-    x = tl.minimum(tl.maximum(x, -128.0), 127.0)
-    rounded = (x + 12582912.0) - 12582912.0
-    {conversion}
-'''
+""" + helper
     source = source.replace(marker, helper + marker, 1)
     replacements = 0
     for name in MIDQ_FUNCTIONS:
@@ -109,35 +117,43 @@ def write_patch(variant):
 
 
 def cpu_check():
-    rng = np.random.default_rng(2026)
-    values = [np.arange(-128, 128, dtype=np.float32)]
-    halfway = np.arange(-128, 127, dtype=np.float32) + 0.5
-    values.extend(
+    bits = np.arange(65536, dtype=np.uint16)
+    halfway = np.arange(-128, 127, dtype=np.float32) + np.float32(0.5)
+    values = np.concatenate(
         [
+            bits.view(np.float16).astype(np.float32),
+            (bits.astype(np.uint32) << 16).view(np.float32),
             halfway,
-            np.nextafter(halfway, -np.inf, dtype=np.float32),
-            np.nextafter(halfway, np.inf, dtype=np.float32),
-            np.array([0.0, -0.0, np.inf, -np.inf, np.nan], dtype=np.float32),
-            rng.normal(size=131072).astype(np.float32),
+            np.nextafter(halfway, np.float32(-np.inf)),
+            np.nextafter(halfway, np.float32(np.inf)),
+            np.arange(-128, 128, dtype=np.float32),
         ]
     )
-    for array in values:
-        clamped = np.nan_to_num(array, nan=0.0).clip(-128, 127)
-        rounded = np.rint(clamped)
-        assert np.array_equal(rounded, np.rint(clamped))
-        direct = rounded.astype(np.float16).astype(np.int8)
-        assert np.array_equal(direct, rounded.astype(np.int8))
-    print(f"CPU checks passed for {sum(len(x) for x in values)} inputs")
+    with np.errstate(invalid="ignore"):
+        clamped = np.clip(np.where(np.isnan(values), np.float32(0), values), -128, 127)
+        rounded = (clamped + np.float32(12582912)) - np.float32(12582912)
+    np.testing.assert_array_equal(rounded, np.rint(clamped))
+    np.testing.assert_array_equal(
+        rounded.astype(np.float16).astype(np.int8), np.rint(clamped).astype(np.int8)
+    )
+    # With a dynamic scale, test the extrema of each possible absolute row max.
+    for peaks in (values[:65536], values[65536:131072]):
+        with np.errstate(invalid="ignore"):
+            scale = np.maximum(np.abs(peaks), np.float32(1e-10)) * np.float32(1.0 / 127)
+            quotient = peaks / scale
+            quotient = np.where(np.isnan(quotient), np.float32(0), quotient)
+            magic = (quotient + np.float32(12582912)) - np.float32(12582912)
+        np.testing.assert_array_equal(magic, np.rint(np.clip(quotient, -128, 127)))
+    print(
+        f"CPU checks passed for {len(values)} conversion inputs and both 16-bit row-max sweeps"
+    )
 
 
-def load_candidate(variant):
-    source = candidate_source(variant)
-    with tempfile.TemporaryDirectory(prefix=f"ascend-midq-{variant}-") as directory:
-        path = Path(directory) / f"fused_moe_int8_{variant}.py"
-        path.write_text(source)
-        spec = importlib.util.spec_from_file_location(path.stem, path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+def load_module(path):
+    spec = importlib.util.spec_from_file_location("_ascend_midq_ab", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
     return module
 
 
@@ -164,7 +180,7 @@ def special_input(columns, dtype):
     x[4].zero_()
     x[4, 0] = -0.0
     halfways = torch.tensor(
-        [-128.0] + [i + 0.5 for i in range(-128, 127)] + [127.0],
+        [i + 0.5 for i in range(-127, 127)],
         device="npu",
         dtype=dtype,
     )
@@ -176,32 +192,50 @@ def special_input(columns, dtype):
 
 def assert_quant_equal(actual, expected):
     assert torch.equal(actual[0], expected[0])
-    torch.testing.assert_close(
-        actual[1], expected[1], rtol=0, atol=0, equal_nan=True
-    )
+    torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0, equal_nan=True)
 
 
 def time_event(fn, repeat):
     for _ in range(3):
-        result = fn()
+        fn()
     torch.npu.synchronize()
     start = torch.npu.Event(enable_timing=True)
     end = torch.npu.Event(enable_timing=True)
     start.record()
     for _ in range(repeat):
-        result = fn()
+        fn()
     end.record()
     torch.npu.synchronize()
-    return start.elapsed_time(end) / repeat, result
+    return start.elapsed_time(end) / repeat
 
 
-def run_npu(variant, case_name, repeat, with_moe):
+def compare_latency(label, old, new, repeat):
+    samples = [[], []]
+    for order in ((0, 1), (1, 0), (0, 1), (1, 0)):
+        for index in order:
+            samples[index].append(time_event((old, new)[index], repeat))
+    old_ms, new_ms = map(statistics.median, samples)
+    print(
+        f"{label}: old={old_ms:.6f} ms new={new_ms:.6f} ms "
+        f"old/new={old_ms / new_ms:.6f}",
+        flush=True,
+    )
+
+
+def run_npu(path, case_name, repeat, with_moe, compare_checkout):
     global torch
     import torch
     import torch_npu  # noqa: F401
+
     from flaggems_vllm.runtime.backend._ascend.ops import fused_moe_int8 as original
 
-    candidate = load_candidate(variant)
+    if Path(original.__file__).resolve() != SOURCE:
+        raise RuntimeError("Use PYTHONPATH=src:. to load the current checkout")
+    candidate = load_module(path)
+    if compare_checkout:
+        original, candidate = candidate, original
+        print(f"old={path} new={SOURCE}")
+    torch.manual_seed(2026)
     for name in CASES:
         if case_name != "all" and name != case_name:
             continue
@@ -221,27 +255,10 @@ def run_npu(variant, case_name, repeat, with_moe):
         actual = candidate._quantize_int8(x, *stats_value)
         assert_quant_equal(actual, expected)
 
-        old_fn = lambda: original._quantize_int8(x, *stats_value)
-        new_fn = lambda: candidate._quantize_int8(x, *stats_value)
-        old_samples, new_samples = [], []
-        for reverse in (False, True):
-            first, second = (new_fn, old_fn) if reverse else (old_fn, new_fn)
-            first_ms, _ = time_event(first, repeat)
-            second_ms, _ = time_event(second, repeat)
-            if reverse:
-                new_samples.append(first_ms)
-                old_samples.append(second_ms)
-            else:
-                old_samples.append(first_ms)
-                new_samples.append(second_ms)
-        old_ms = statistics.median(old_samples)
-        new_ms = statistics.median(new_samples)
-        print(
-            f"{name} independent MidQ: old={old_ms:.6f} ms "
-            f"new={new_ms:.6f} ms old/new={old_ms / new_ms:.6f}",
-            flush=True,
-        )
-        del x, stats_value, expected, actual
+        old_fn = partial(original._quantize_int8, x, *stats_value)
+        new_fn = partial(candidate._quantize_int8, x, *stats_value)
+        compare_latency(f"{name} independent MidQ", old_fn, new_fn, repeat)
+        del old_fn, new_fn, x, stats_value, expected, actual
         torch.npu.empty_cache()
 
         if not with_moe:
@@ -250,55 +267,54 @@ def run_npu(variant, case_name, repeat, with_moe):
 
         shape = MOE_SHAPES[name]
         torch.manual_seed(2026)
-        args = next(FusedMoEINT8Benchmark._int8_input_fn(None, shape, torch.bfloat16))
-        old_moe = lambda: original.fused_experts_int8(
-            *args[:5], False, *args[5:]
-        )
-        new_moe = lambda: candidate.fused_experts_int8(
-            *args[:5], False, *args[5:]
-        )
+        bench = FusedMoEINT8Benchmark("fused_experts_impl", None, [torch.bfloat16])
+        args = next(bench._int8_input_fn(shape, torch.bfloat16))
+        old_moe = partial(original.fused_experts_int8, *args[:5], False, *args[5:])
+        new_moe = partial(candidate.fused_experts_int8, *args[:5], False, *args[5:])
         expected = old_moe()
         actual = new_moe()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
-        old_samples, new_samples = [], []
-        for reverse in (False, True):
-            first, second = (new_moe, old_moe) if reverse else (old_moe, new_moe)
-            first_ms, _ = time_event(first, repeat)
-            second_ms, _ = time_event(second, repeat)
-            if reverse:
-                new_samples.append(first_ms)
-                old_samples.append(second_ms)
-            else:
-                old_samples.append(first_ms)
-                new_samples.append(second_ms)
-        old_ms = statistics.median(old_samples)
-        new_ms = statistics.median(new_samples)
-        print(
-            f"{name} full MoE: old={old_ms:.6f} ms new={new_ms:.6f} ms "
-            f"old/new={old_ms / new_ms:.6f}",
-            flush=True,
-        )
-        del args, expected, actual
+        compare_latency(f"{name} full MoE", old_moe, new_moe, repeat)
+        del old_moe, new_moe, args, expected, actual
         torch.npu.empty_cache()
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--variant", choices=("saturate", "direct"), required=True)
-    parser.add_argument("--patch", action="store_true")
-    parser.add_argument("--npu", action="store_true")
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--variant", choices=("saturate", "direct"))
+    choice.add_argument(
+        "--baseline",
+        type=Path,
+        help="Trusted local Python module to run as the old implementation against this checkout",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--patch", action="store_true")
+    mode.add_argument("--npu", action="store_true")
     parser.add_argument("--case", choices=("all", *CASES), default="qwen")
     parser.add_argument("--moe", action="store_true")
     parser.add_argument("--repeat", type=int, default=20)
     args = parser.parse_args()
-    cpu_check()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    if (args.baseline or args.moe) and not args.npu:
+        parser.error("--baseline and --moe require --npu")
     if args.patch:
         write_patch(args.variant)
-    else:
-        candidate_source(args.variant)
-        print(f"{args.variant}: candidate syntax and four MidQ callsites passed")
+        return
+    cpu_check()
+    if args.baseline:
+        run_npu(
+            args.baseline.resolve(strict=True), args.case, args.repeat, args.moe, True
+        )
+        return
+    source = candidate_source(args.variant)
+    print(f"{args.variant}: candidate syntax and four MidQ callsites passed")
     if args.npu:
-        run_npu(args.variant, args.case, args.repeat, args.moe)
+        with tempfile.TemporaryDirectory(prefix="ascend-midq-") as directory:
+            path = Path(directory) / f"fused_moe_int8_{args.variant}.py"
+            path.write_text(source)
+            run_npu(path, args.case, args.repeat, args.moe, False)
 
 
 if __name__ == "__main__":

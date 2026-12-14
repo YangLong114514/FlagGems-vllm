@@ -831,6 +831,7 @@ def test_fused_moe_int8(config):
         ((40, 16, 128, 8), False),
         ((16, 8, 2048, 8), False),
         ((40, 16, 2048, 8), False),
+        ((1036, 256, 2048, 8), False),
         ((4096, 256, 2048, 8), False),
         ((4108, 256, 2048, 8), False),
         ((6, 8, 2048, 2), True),
@@ -838,6 +839,7 @@ def test_fused_moe_int8(config):
         ((3, 16, 7168, 8), False),
         ((2, 8, 2560, 2), False),
         ((6, 8, 4096, 2), True),
+        ((4096, 8, 4096, 2), True),
     ],
 )
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
@@ -917,6 +919,43 @@ def test_fused_moe_int8_ascend_dynamic_quant_scatter(config, special_values):
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
+def test_fused_moe_int8_ascend_quant_extrema(dtype):
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import _quantize_int8
+
+    # Sweep the finite row maxima across exponents, including the largest value.
+    info = torch.finfo(dtype)
+    peaks = torch.tensor(
+        [
+            0.0,
+            info.tiny,
+            1.0,
+            127.0,
+            info.max / 2,
+            info.max,
+            float("inf"),
+            float("nan"),
+        ],
+        dtype=dtype,
+    )
+    hidden = torch.zeros((peaks.numel(), 512), dtype=dtype)
+    hidden[:, 0] = peaks
+    hidden[:, 1] = -peaks
+    hidden[3, 2:256] = torch.arange(-127, 127, dtype=torch.float32) + 0.5
+    hidden = hidden.to(device)
+    q, scale = _quantize_int8(hidden)
+    # The Ascend kernel uses a nonzero FP32 floor even for all-zero FP16 rows.
+    # Creating the constant as a torch.float16 tensor would underflow to zero.
+    amax = hidden.float().abs().amax(dim=1, keepdim=True)
+    ref_scale = amax.clamp_min(1e-10) * (1.0 / 127.0)
+    quotient = hidden.float() / ref_scale
+    expected = torch.where(quotient.isnan(), 0.0, quotient.round().clamp(-128, 127))
+    assert torch.equal(q, expected.to(torch.int8))
+    torch.testing.assert_close(scale, ref_scale, rtol=1e-3, atol=0.0, equal_nan=True)
+
+
+@pytest.mark.fused_experts_impl
 @pytest.mark.parametrize(
     "config,special_values",
     [
@@ -988,6 +1027,99 @@ def test_fused_moe_int8_ascend_quant_tile_stats(config, special_values):
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize(
+    "experts,rows",
+    [(8, 129), (256, 2048), (256, 2049), (256, 16383), (256, 16385)],
+)
+@pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
+def test_fused_moe_int8_ascend_sorted_routes(experts, rows):
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
+        _align_experts_inverse,
+    )
+
+    # An entire block can go to the last expert. Include empty experts and
+    # a partial block with the largest valid ID next to the padding sentinel.
+    ids = torch.arange(rows, dtype=torch.int32) % 3
+    ids[-min(rows, 4097) :] = experts - 1
+    inverse = torch.empty(rows, dtype=torch.int32, device=device)
+    counts = _align_experts_inverse(ids.to(device), experts, inverse)
+    expected = ids.argsort(stable=True).argsort()
+    assert torch.equal(inverse.cpu(), expected.int())
+    assert torch.equal(counts.cpu(), ids.bincount(minlength=experts).int())
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("k,rows", [(128, 8193), (512, 16385)])
+@pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
+def test_fused_moe_int8_ascend_scheduled_down(k, rows):
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
+        _grouped_matmul_int8,
+    )
+
+    torch.manual_seed(41)
+    n = 2048
+    x = torch.randint(-127, 128, (rows, k), device=device, dtype=torch.int8)
+    w = torch.randint(-127, 128, (256, n, k), device=device, dtype=torch.int8)
+    xs = torch.rand(rows, device=device) * 0.01
+    ws = torch.rand(256, n, device=device) * 0.01
+    counts = torch.zeros(256, dtype=torch.int32)
+    counts[0], counts[127], counts[255] = 1, 128, rows - 129
+
+    def run(start, end, left, right):
+        return _grouped_matmul_int8(
+            x[start:end],
+            w[left:right],
+            xs[start:end],
+            ws[left:right],
+            counts[left:right].to(device),
+            torch.bfloat16,
+        )
+
+    # Two smaller expert groups use the original scheduler on the same rows.
+    actual = run(0, rows, 0, 256)
+    assert torch.equal(actual[:129], run(0, 129, 0, 128))
+    assert torch.equal(actual[129:], run(129, rows, 128, 256))
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
+def test_fused_moe_int8_ascend_wide_quant(dtype):
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
+        _grouped_matmul_silu_quant_int8,
+    )
+
+    # Test a partial final tile, empty experts and non-finite input scales.
+    # Splitting at 32 rows per expert forces the original narrow tile and RNE.
+    torch.manual_seed(321)
+    rows, experts, hidden = 1955, 8, 2048
+    x = torch.randint(-127, 128, (rows, hidden), device=device, dtype=torch.int8)
+    w = torch.randint(
+        -127, 128, (experts, 256, hidden), device=device, dtype=torch.int8
+    )
+    ws = torch.rand(experts, 256, device=device) * 0.01
+    xs = torch.rand(rows, 1, device=device) * 0.01
+    xs[:5, 0] = torch.tensor(
+        [0.0, float("nan"), float("inf"), 1e-25, 0.125], device=device
+    )
+
+    def run(start, end):
+        counts = torch.zeros(experts, dtype=torch.int32, device=device)
+        counts[0] = end - start
+        return _grouped_matmul_silu_quant_int8(
+            x[start:end], w, xs[start:end], ws, counts, dtype
+        )
+
+    actual = run(0, rows)
+    step = 32 * experts
+    parts = [run(i, min(i + step, rows)) for i in range(0, rows, step)]
+    for result, chunks in zip(actual, zip(*parts)):
+        torch.testing.assert_close(
+            result, torch.cat(chunks), rtol=0, atol=0, equal_nan=True
+        )
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.parametrize(
     "config",
     [
         (128, 128, 4),
@@ -1041,6 +1173,8 @@ def test_fused_moe_int8_ascend_unsort_weighted_sum(config):
         (128, 16, 128, 256, 4),
         (1, 1, 64, 5120, 1),
         (1, 1, 64, 5136, 1),
+        (256, 8, 2048, 128, 4),
+        (256, 8, 2048, 512, 4),
     ],
 )
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires vllm-ascend")
