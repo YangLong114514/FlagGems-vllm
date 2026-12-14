@@ -9,9 +9,9 @@
 - 输入：BF16/FP16 hidden states，INT8 per-channel 权重，动态 per-token activation 量化。
 - SpeedUp 定义：`Native latency / FlagGems latency`，大于 1 才表示 FlagGems 更快。
 - 主要性能口径：`benchmark/test_fused_moe_int8.py --mode kernel`，即一次算子调用内全部设备 kernel 的时间之和。
-- 当前状态：正确性测试通过，但标准 25 个 Shape 的性能均未达到 Native，20x 目标远未实现，不能视为性能验收通过。
+- 当前状态（`76095578`）：第 34 节记录的正确性组合为 32 passed，25 个 Shape 正式 benchmark 的 SpeedUp 几何平均为 **0.845169×**。Qwen I=128 的四个大 Shape 已超过 Native，部分关键 Shape 仍低于 0.9×。第 36 节为最新全量 Profile，第 37 节列出[下一轮实验及复现脚本](tools/bench_ascend_moe_midq.py)，候选尚待上卡。
 
-当前代码尚未提交或推送。专用实现位于：
+专用实现位于：
 
 - `src/flaggems_vllm/runtime/backend/_ascend/ops/fused_moe_int8.py`
 - 分发入口：`src/flaggems_vllm/runtime/backend/_ascend/ops/fused_moe.py:1809`
@@ -2250,3 +2250,95 @@ Qwen I=128 家族总量已快于 Native。四个大 Shape 的 Profile SpeedUp �
 | 285B decode | 0.403616 | 0.355916 | **1.134020** | 已反超 |
 
 Qwen I=512 M=16384 的 down MAC ratio 当前为 0.387，Native 为 0.403，已明显接近。当前优先级是 MidQ、Route+Q1、DeepSeek grouped GEMM；不应再把 Qwen down GEMM 视为主要瓶颈。50 份 Profile 的阶段和均与总设备时间一致。
+
+## 37. 下一轮实验计划（基于 `76095578`，待上卡）
+
+先测独立 MidQ 最后的 INT8 转换，再分别验证宽行 Q1 和 DeepSeek 的权重布局。Qwen I=512 的片上融合单独做原型。这一轮只新增[实验脚本](tools/bench_ascend_moe_midq.py)，生产算子保持第 34 节版本。下文的性能数字来自第 34、36 节或据此推算，候选尚无 NPU 实测结果。
+
+### 37.1 目标与优先级
+
+第 36 节的 25 个 Shape 合计慢 14.678316 ms。Native 把中间量化合入了部分 GEMM1，因此应合并比较 GEMM1+MidQ，两者合计差距为 8.999288 ms（61.31%）。按模型拆分，DeepSeek 占总差距的 42.26%，Qwen I=512 占 28.55%。前者主要慢在两次 GEMM，后者的独立 MidQ 和 Route+Q1 更值得优先测。
+
+以第 36.4 节的 Profile 为基线，假设 Native 时间不变，达到 0.9× 至少需节省 `max(0, FlagGems - Native / 0.9)`。下表仅用于估算优化空间，正式验收仍使用 25 个 Shape 的 kernel benchmark。
+
+| 代表 Shape | Native (ms) | FlagGems (ms) | 至少需节省 (ms) | 优先验证 |
+|---|---:|---:|---:|---|
+| Qwen I=512，M=16384 | 4.880872 | 6.464348 | 1.041157 | MidQ 转换，再看 Q1 和片上融合 |
+| DeepSeek M=256 | 7.584220 | 9.727292 | 1.300381 | GEMM1 权重分块读取 |
+| Mixtral M=512 | 1.750952 | 2.106148 | 0.160646 | 带统计表的 MidQ、宽行 Q1 |
+| 285B prefill | 23.803252 | 26.343812 | 0 | 已达 0.9×，验证 MidQ 能否继续缩短 |
+
+Qwen I=512 的 MidQ 耗时为 1.287884 ms。即使把它减半，其他阶段不变时 SpeedUp 也只有约 0.839×，仍需再省约 0.397 ms。Qwen I=128 的四个大 Shape 和 285B decode 已快于 Native，应作为回归检查项。
+
+### 37.2 P0：单独验证 MidQ 最后的 INT8 转换
+
+[当前舍入函数](src/flaggems_vllm/runtime/backend/_ascend/ops/fused_moe_int8.py#L47)先将 NaN 置零、截断到 `[-128, 127]`，再用 FP32 加减 12582912 做最近偶数舍入（RNE），最后调用 `.to(tl.int8)`。此时每个值已经是 INT8 范围内的整数。假设通用转换仍产生额外的溢出处理指令，可以只替换末尾的转换来验证。
+
+| 候选 | 实现与依据 | 需关注 |
+|---|---|---|
+| `saturate` | 参考 [attention.py](src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py#L2254)，用 `al.cast(rounded, tl.int8, overflow_mode="saturate")` | 当前 FlagTree 版本能否编译，生成的向量指令是否减少 |
+| `direct` | 参考 [GDN 的纯 Triton 转换](src/flaggems_vllm/runtime/backend/_ascend/ops/gdn_w8a16_int8.py#L209)，将已舍入整数转为 FP16，再用 `create_fp_to_si` 直接转 INT8 | FP16 可精确表示这 256 个整数。需核对编译器内部接口兼容性、临时缓冲区和实际转换指令 |
+
+两组候选都保留 `tl.div_rn`、FP32 舍入、scale、epsilon、异常值处理、tile 和流水参数。FP16 转换必须放在 RNE 之后，提前转换会改变半整数附近的结果。第 27 节已验证倒数乘法和 Newton 修正会改变部分 INT8 输出。
+
+脚本只替换 MidQ 的四个调用点，覆盖 I=512 的 16 行常驻、I=2048 的单行常驻、无统计表的宽行和 I≥4096 的统计表路径。Q1 继续使用原函数。当前四个大 Shape 中，Mixtral 和 285B 走统计表路径。脚本还用 17 行、I=4096 和 14336 的输入检查无统计表分支。
+
+### 37.3 MidQ A/B 实验与复现
+
+在项目根目录运行 [tools/bench_ascend_moe_midq.py](tools/bench_ascend_moe_midq.py)。脚本从当前工作区的 [fused_moe_int8.py](src/flaggems_vllm/runtime/backend/_ascend/ops/fused_moe_int8.py) 生成候选，在临时目录加载，不修改生产文件。复现本节应使用 `76095578` 的算子实现，先完成 A/B，再考虑应用补丁。
+
+```bash
+script=tools/bench_ascend_moe_midq.py
+
+# CPU 数值检查、候选 Python 语法与补丁适用性检查
+for variant in saturate direct; do
+    python "$script" --variant "$variant"
+    python "$script" --variant "$variant" --patch | git apply --check
+done
+
+# Ascend 环境，先测 Qwen I=512 的单独 MidQ
+python "$script" --variant saturate --npu --case qwen
+python "$script" --variant direct --npu --case qwen
+
+# 扩展到四个代表 Shape，同时测完整 fused_experts_int8 路径
+for variant in saturate direct; do
+    python "$script" --variant "$variant" --npu --case all --moe --repeat 20
+done
+```
+
+- **本机已验证**：NumPy 检查了全部 FP16、BF16 位型，FP32 半整数及两侧相邻值，以及全部 INT8 整数，共 132,093 个输入。FP32 舍入结果与 `rint` 一致，舍入后经 FP16 转 INT8 零差异。两个候选均通过 Python 语法和 `git apply --check`。本机没有可见 NPU，尚未验证 Ascend 编译、设备数值或时延。
+- **设备对拍**：`--case` 可选 `qwen`、`285b`、`mixtral`、`deepseek` 或 `all`。每组先检查 BF16、FP16 的 17 行尾块、零行、NaN、Inf、负零和半整数，再检查大 Shape 的 BF16 输入。INT8 和 scale 使用零容差比较，允许相同位置的 NaN。`--moe` 复用正式 benchmark 的输入生成函数，另检查完整输出，需要足够显存容纳专家权重。
+- **初筛计时**：每个 Shape 固定随机种子 2026，原实现和候选共用输入，各预热 3 次，按 A/B、B/A 交替计时，默认各 20 次。报告 NPU Event 中位数及 `old/new`。独立 MidQ 计时不含统计表构造，完整路径包含 GEMM1 生成统计表的成本。
+- **正式验收**：Event 比值仅反映候选相对原实现的变化。若收益稳定，用 `--variant <名称> --patch` 导出该候选供审阅。在集成候选的工作区复跑第 24.3 节正确性组合（第 34 节基线为 32 passed）和第 34.3 节完整 benchmark，另存结果文件。记录逐 Shape 的 Native/FlagGems 时延、几何平均值及回退项。仅当输出一致、完整路径有稳定收益且关键 Shape 无明显回退时保留。
+
+### 37.4 P1：宽行 Q1 的舍入链
+
+[单行 scatter](src/flaggems_vllm/runtime/backend/_ascend/ops/fused_moe_int8.py#L939)在 H=4096 和 7168 仍调用通用 `_round_to_int8_even`。先只换成已有的 `_round_to_int8_even_magic`，保留两遍读取、尾块处理和 scatter 顺序。用 Mixtral、285B prefill 和 DeepSeek 检查 Q1、Route+Q1 及完整 MoE 的时间。若 P0 的转换另有收益，再单独叠加验证。
+
+Qwen H=2048 已走 persistent + magic RNE，不会直接受益于这项修改。第 28 节的 TensorView scatter 和第 35 节的并行 chunkmeta 均未取得稳定收益。对 Qwen 先分开采集激活写入、scale 写入和 inverse 构造的耗时，再决定是否改变 scatter 布局。
+
+### 37.5 P1：DeepSeek 小 expert 的权重分块
+
+DeepSeek M=256、E=256、top-k=8，平均每个 expert 仅 8 行。[GEMM1](src/flaggems_vllm/runtime/backend/_ascend/ops/fused_moe_int8.py#L248) 使用 BM16、BN128、BK512，gate 和 up 沿 K 连续，但一个 128×512 权重块的相邻行相距 7168 字节。第 15.3 节普通转置、31.1 节调 tile 和第 35.1 节紧凑表均未带来稳定收益。
+
+CPU 模拟使用 NumPy `default_rng(20261214)`，按 M=1、4、16、64、128、256 顺序各生成 200 组均匀随机路由，每个 token 从 256 个 expert 中无放回选 8 个。每组按 `sum(ceil(count[e] / 16)) × 2 × 2048 × 7168` 字节估算 W1 读取量。该估计按每个 M tile 读取一份 expert 权重计算，未计缓存复用，实际 GM 流量需用硬件计数确认。
+
+| M | 平均活跃 expert 数 | W1 估算读取量 (GiB) |
+|---:|---:|---:|
+| 16 | 102.30 | 2.80 |
+| 64 | 222.17 | 6.07 |
+| 128 | 251.50 | 6.88 |
+| 256 | 255.95 | 7.02 |
+
+候选将 W1 从 `[E, 2I, H]` 预排为 `[E, I/128, H/512, 2, 128, 512]`。维度 2 依次放 gate、up，块内保持原有的 N、K 顺序。目标是让一次 K 迭代的两块权重相邻，每块连续 64 KiB。布局改变不减少权重元素数，需实测搬运是否更高效。
+
+- CPU 已检查 DeepSeek 和 Mixtral 单个 expert 全部权重位置的索引往返。上卡先测 DeepSeek M=16、64、256，对比均匀及偏斜路由下的 G1 时间、GM 读取量、L2 命中率、MTE2 和 MAC 占比。
+- 首轮固定 BM/BN/BK、K 循环顺序和 scale 布局，检查 gate/up 累加值、SwiGLU、量化输出和完整结果。若收益成立，再评估加载期预排接口、额外显存及预处理摊销。禁止按裸指针永久缓存。非整除形状保留原路径。
+
+### 37.6 P2：Qwen I=512 的 Cube/Vector 片上融合
+
+M=16384、top-k=8 时，BF16 中间张量为 `131072 × 512 × 2 B = 128 MiB`。若能片上完成量化，理论上可省掉 128 MiB 写出和 128 MiB 回读。实际 GM 流量及耗时还取决于缓存和同步。
+
+保留 GEMM1 的 BN128，Cube 依次产生四组 gate/up tile。Vector 按小行块在 UB 中汇集经过存储精度舍入的 SwiGLU 结果，收齐 512 列后完成全行 amax、NaN 传播和 INT8 量化。先验证单个行块的交接、同步与 UB 生命周期，再扩展到多 expert，并检查 Cube 等待时间和 GEMM1+MidQ 合计时延。
+
+第 22、26 节已记录全行大 tile 溢出、down 内重复量化和 BF16 写回再读的回退。第 32 节的 TensorView lowering 仍是风险。原型可从已验证的 `dsa.copy → L1 → tl.dot` 起步，先确认 Cube 到 Vector 的交接可编译且数据正确，再考虑 285B 的宽行。
