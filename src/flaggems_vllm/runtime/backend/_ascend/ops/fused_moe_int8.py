@@ -61,8 +61,10 @@ def _cast_integral_half_to_int8(value, _semantic=None):
 
 @triton.jit
 def _round_to_int8_even_magic_direct(x):
+    # Only for dynamic quantization with a scale from the same rounded row.
+    # |x| <= 127 up to FP32 roundoff, well below the 127.5 RNE boundary.
+    # Zero scales, Inf/Inf and NaN rows can still produce NaN quotients.
     x = tl.where(x == x, x, 0.0)
-    x = tl.minimum(tl.maximum(x, -128.0), 127.0)
     rounded = (x + 12582912.0) - 12582912.0
     return _cast_integral_half_to_int8(rounded.to(tl.float16))
 
@@ -179,6 +181,133 @@ def _decode_align_gather_quant_kernel(
 
 
 @triton.jit
+def _build_down_tiles_kernel(counts_ptr, table, BM: tl.constexpr):
+    # Each expert contributes ceil(rows / BM) tasks. Find their owners
+    # without host synchronization, including when some experts are empty.
+    expert = tl.arange(0, 256)
+    counts = tl.load(counts_ptr + expert)
+    rows = tl.cumsum(counts, 0)
+    ends = tl.cumsum(tl.cdiv(counts, BM), 0)
+    idx = tl.program_id(0) * 256 + expert
+    group = tl.zeros((256,), tl.int32)
+    for s in tl.static_range(7, -1, -1):
+        mid = group + (1 << s)
+        end = tl.gather(ends.to(tl.float32), mid - 1, axis=0)
+        group = tl.where(end <= idx, mid, group)
+    group_end = tl.gather(rows.to(tl.float32), group, axis=0).to(tl.int32)
+    tiles_end = tl.gather(ends.to(tl.float32), group, axis=0).to(tl.int32)
+    count = tl.gather(counts.to(tl.float32), group, axis=0).to(tl.int32)
+    start = group_end - count + (idx - tiles_end + tl.cdiv(count, BM)) * BM
+    # Pack expert (8 bits), row offset (17 bits) and valid rows minus one
+    # (7 bits). Entries past the total task count are never consumed.
+    length = tl.minimum(group_end - start, BM)
+    info = group | (start << 8) | ((length - 1) << 25)
+    tl.store(table + 1 + idx, info)
+    if tl.program_id(0) == 0:
+        tl.store(table, tl.max(ends, axis=0))
+
+
+@triton.jit
+def _down_tile(
+    A,
+    B,
+    C,
+    A_scale,
+    B_scale,
+    group_idx,
+    group_start,
+    group_end,
+    tile_m,
+    tile_n,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    num_k_tiles: tl.constexpr = (K + BLOCK_K - 1) // BLOCK_K
+    offsets_m = group_start + tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offsets_n = tile_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offsets_k = tl.arange(0, BLOCK_K)
+    offsets_m = offsets_m.to(tl.int64)
+    offsets_k = offsets_k.to(tl.int64)
+    group_base = group_idx.to(tl.int64) * K * N
+    a_base = A + offsets_m[:, None] * K + offsets_k[None, :]
+    b_base = B + group_base + offsets_n[:, None] * K + offsets_k[None, :]
+    mask_m = offsets_m < group_end
+    mask_n = offsets_n < N
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+
+    for k_idx in tl.range(num_k_tiles):
+        rotated_k = ((k_idx + tile_m) % num_k_tiles).to(tl.int64)
+        mask_k = offsets_k < K - rotated_k * BLOCK_K
+        a = tl.load(
+            a_base + rotated_k * BLOCK_K,
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0,
+        )
+        b = tl.load(
+            b_base + rotated_k * BLOCK_K,
+            mask=mask_n[:, None] & mask_k[None, :],
+            other=0,
+        )
+        accumulator += tl.dot(a, tl.trans(b), out_dtype=tl.int32)
+
+    a_scale = tl.load(A_scale + offsets_m, mask=mask_m, other=0.0).to(tl.float32)
+    b_scale = tl.load(
+        B_scale + group_idx.to(tl.int64) * N + offsets_n,
+        mask=mask_n,
+        other=0.0,
+    ).to(tl.float32)
+    output = accumulator.to(tl.float32) * a_scale[:, None] * b_scale[None, :]
+    tl.store(
+        C + offsets_m[:, None] * N + offsets_n[None, :],
+        output.to(C.dtype.element_ty),
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+@triton.jit
+def _scheduled_down_kernel(
+    A,
+    B,
+    C,
+    A_scale,
+    B_scale,
+    table,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    total_tiles = tl.load(table)
+    num_n_tiles: tl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
+    for block in range(tl.program_id(0), total_tiles * num_n_tiles, tl.num_programs(0)):
+        info = tl.load(table + 1 + block // num_n_tiles)
+        group_idx = info & 255
+        start = (info >> 8) & 131071
+        end = start + ((info >> 25) & 127) + 1
+        _down_tile(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            group_idx,
+            start,
+            end,
+            0,
+            block % num_n_tiles,
+            N,
+            K,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+        )
+
+
+@triton.jit
 def _grouped_matmul_int8_kernel(
     A,
     B,
@@ -196,7 +325,6 @@ def _grouped_matmul_int8_kernel(
     total_cores = tl.num_programs(0)
     core_idx = tl.program_id(0)
     num_n_tiles: tl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
-    num_k_tiles: tl.constexpr = (K + BLOCK_K - 1) // BLOCK_K
     last_count = 0
     group_start = 0
     group_end = 0
@@ -215,46 +343,22 @@ def _grouped_matmul_int8_kernel(
                 num_n_tiles,
                 8,
             )
-            offsets_m = group_start + tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
-            offsets_n = tile_n * BLOCK_N + tl.arange(0, BLOCK_N)
-            offsets_k = tl.arange(0, BLOCK_K)
-            offsets_m = offsets_m.to(tl.int64)
-            offsets_k = offsets_k.to(tl.int64)
-            group_base = group_idx.to(tl.int64) * K * N
-            a_base = A + offsets_m[:, None] * K + offsets_k[None, :]
-            b_base = B + group_base + offsets_n[:, None] * K + offsets_k[None, :]
-            mask_m = offsets_m < group_end
-            mask_n = offsets_n < N
-            accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
-
-            for k_idx in tl.range(num_k_tiles):
-                rotated_k = ((k_idx + tile_m) % num_k_tiles).to(tl.int64)
-                mask_k = offsets_k < K - rotated_k * BLOCK_K
-                a = tl.load(
-                    a_base + rotated_k * BLOCK_K,
-                    mask=mask_m[:, None] & mask_k[None, :],
-                    other=0,
-                )
-                b = tl.load(
-                    b_base + rotated_k * BLOCK_K,
-                    mask=mask_n[:, None] & mask_k[None, :],
-                    other=0,
-                )
-                accumulator += tl.dot(a, tl.trans(b), out_dtype=tl.int32)
-
-            a_scale = tl.load(A_scale + offsets_m, mask=mask_m, other=0.0).to(
-                tl.float32
-            )
-            b_scale = tl.load(
-                B_scale + group_idx.to(tl.int64) * N + offsets_n,
-                mask=mask_n,
-                other=0.0,
-            ).to(tl.float32)
-            output = accumulator.to(tl.float32) * a_scale[:, None] * b_scale[None, :]
-            tl.store(
-                C + offsets_m[:, None] * N + offsets_n[None, :],
-                output.to(C.dtype.element_ty),
-                mask=mask_m[:, None] & mask_n[None, :],
+            _down_tile(
+                A,
+                B,
+                C,
+                A_scale,
+                B_scale,
+                group_idx,
+                group_start,
+                group_end,
+                tile_m,
+                tile_n,
+                N,
+                K,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
             )
 
         last_count = current_count % total_cores
@@ -278,6 +382,7 @@ def _grouped_matmul_silu_int8_kernel(
     BLOCK_K: tl.constexpr,
     FUSE_QUANT: tl.constexpr,
     storage_dtype: tl.constexpr,
+    DIRECT_QUANT: tl.constexpr = False,
 ):
     total_cores = tl.num_programs(0)
     core_idx = tl.program_id(0)
@@ -356,7 +461,11 @@ def _grouped_matmul_silu_int8_kernel(
                 eps = tl.full((), 1e-10, tl.float32).to(storage_dtype).to(tl.float32)
                 amax = tl.maximum(amax, eps) + nan_term
                 scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
-                q = _round_to_int8_even(tl.div_rn(value, scale[:, None]))
+                quotient = tl.div_rn(value, scale[:, None])
+                if DIRECT_QUANT:
+                    q = _round_to_int8_even_magic_direct(quotient)
+                else:
+                    q = _round_to_int8_even(quotient)
                 tl.store(
                     C + offsets_m[:, None] * N + offsets_n[None, :],
                     q,
@@ -585,8 +694,8 @@ def _int8_quantize_rows_resident_magic_kernel(
         other=0.0,
     )
     xf = x.to(tl.float32)
-    amax = tl.max(tl.where(row_mask[:, None], tl.abs(xf), 0.0), axis=1)
-    nan_term = tl.sum(tl.where(row_mask[:, None] & (xf != xf), xf, 0.0), axis=1)
+    amax = tl.max(tl.abs(xf), axis=1)
+    nan_term = tl.sum(tl.where(xf != xf, xf, 0.0), axis=1)
     eps = tl.full((), 1e-10, tl.float32).to(X.dtype.element_ty).to(tl.float32)
     amax = tl.maximum(amax, eps) + nan_term
     scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
@@ -795,6 +904,51 @@ def _moe_align_inverse_chunkscatter_kernel(
 
 
 @triton.jit
+def _moe_sort_routes_kernel(
+    topk_ids,
+    counts,
+    routes,
+    numel,
+    EXPERTS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    LOG_C: tl.constexpr,
+    SINGLE: tl.constexpr,
+):
+    c = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK_C)
+    offsets = c * BLOCK_C + lanes
+    ids = tl.load(topk_ids + offsets, mask=offsets < numel, other=EXPERTS)
+    # Sort once for both the histogram and the stable local ranks.
+    keys = al.sort((ids.to(tl.int32) * BLOCK_C + lanes).to(tl.float32), dim=0)
+    e = tl.arange(0, EXPERTS)
+    ends = tl.zeros((EXPERTS,), tl.int32)
+    for i in tl.static_range(LOG_C, -1, -1):
+        idx = ends + (1 << i)
+        mid = tl.minimum(idx, BLOCK_C) - 1
+        val = tl.gather(keys, mid, axis=0)
+        ends = tl.where((idx <= BLOCK_C) & (val < (e + 1) * BLOCK_C), idx, ends)
+    starts = tl.gather(
+        ends.to(tl.float32), (e + EXPERTS - 1) & (EXPERTS - 1), axis=0
+    ).to(tl.int32)
+    starts = tl.where(e == 0, 0, starts)
+    tl.store(counts + c * EXPERTS + e, ends - starts)
+
+    ordered = keys.to(tl.int32)
+    if SINGLE:
+        original = ordered & (BLOCK_C - 1)
+        perm = al.sort((original * BLOCK_C + lanes).to(tl.float32), dim=0)
+        tl.store(routes + lanes, perm.to(tl.int32) & (BLOCK_C - 1), mask=lanes < numel)
+    else:
+        # At most 11 bits for the lane, 8 for the expert, 11 for rank.
+        # The sentinel expert maps to zero for the gather and is never emitted.
+        experts = (ordered >> LOG_C) & 255
+        rank = lanes - tl.gather(starts.to(tl.float32), experts, axis=0).to(tl.int32)
+        tl.store(
+            routes + offsets, (ordered & (256 * BLOCK_C - 1)) | (rank << (LOG_C + 8))
+        )
+
+
+@triton.jit
 def _moe_align_inverse_contiguous_kernel(
     topk_ids,
     inverse_permutation,
@@ -802,37 +956,42 @@ def _moe_align_inverse_contiguous_kernel(
     numel,
     num_experts,
     BLOCK_C: tl.constexpr,
+    PACKED: tl.constexpr,
+    LOG_C: tl.constexpr,
 ):
     c = tl.program_id(0)
     lanes = tl.arange(0, BLOCK_C)
     offsets = c * BLOCK_C + lanes
     valid = offsets < numel
-    ids = tl.load(topk_ids + offsets, mask=valid, other=0).to(tl.int32)
-    keys = ids.to(tl.float32) * 4096.0 + lanes.to(tl.float32)
-    keys = tl.where(valid, keys, 1e30)
-    sorted_keys = al.sort(keys, dim=0)
-    sorted_ids = tl.where(valid, sorted_keys, 0.0).to(tl.int32)
-    experts = sorted_ids >> 12
-    local_ids = sorted_ids & 4095
-    run = tl.associative_scan((sorted_ids & 0x7FFFF000) | 1, 0, _moe_keyed_add)
-    local_rank = (run - 1) & 4095
-    base = tl.load(chunk_offs + c * num_experts + experts, mask=valid, other=0)
-    destinations = base + local_rank
-    if (c + 1) * BLOCK_C <= numel:
-        restore_keys = (local_ids * BLOCK_C + lanes).to(tl.float32)
-        restore_keys = tl.where(valid, restore_keys, BLOCK_C - 1)
-        restore_keys = al.sort(restore_keys, dim=0)
-        restore_lanes = restore_keys.to(tl.int32) & (BLOCK_C - 1)
-        ordered_destinations = tl.gather(
-            destinations.to(tl.float32), restore_lanes, axis=0
-        ).to(tl.int32)
-        tl.store(inverse_permutation + offsets, ordered_destinations, mask=valid)
+    if PACKED:
+        data = tl.load(topk_ids + offsets)
+        local_ids = data & (BLOCK_C - 1)
+        experts = (data >> LOG_C) & 255
+        local_rank = data >> (LOG_C + 8)
+        bases = tl.load(chunk_offs + c * 256 + tl.arange(0, 256))
+        base = tl.gather(bases.to(tl.float32), experts, axis=0).to(tl.int32)
     else:
-        tl.store(
-            inverse_permutation + c * BLOCK_C + local_ids,
-            destinations,
-            mask=valid,
-        )
+        ids = tl.load(topk_ids + offsets, mask=valid, other=0).to(tl.int32)
+        keys = ids.to(tl.float32) * 4096.0 + lanes.to(tl.float32)
+        keys = tl.where(valid, keys, 1e30)
+        sorted_keys = al.sort(keys, dim=0)
+        sorted_ids = tl.where(valid, sorted_keys, 0.0).to(tl.int32)
+        experts = sorted_ids >> 12
+        local_ids = sorted_ids & 4095
+        run = tl.associative_scan((sorted_ids & 0x7FFFF000) | 1, 0, _moe_keyed_add)
+        local_rank = (run - 1) & 4095
+        base = tl.load(chunk_offs + c * num_experts + experts, mask=valid, other=0)
+    destinations = base + local_rank
+    # Padding follows all valid keys after the first sort. Give each
+    # padded lane its own suffix index so the second sort is a permutation.
+    local_ids = tl.where(valid, local_ids, lanes)
+    restore_keys = (local_ids * BLOCK_C + lanes).to(tl.float32)
+    restore_keys = al.sort(restore_keys, dim=0)
+    restore_lanes = restore_keys.to(tl.int32) & (BLOCK_C - 1)
+    ordered_destinations = tl.gather(
+        destinations.to(tl.float32), restore_lanes, axis=0
+    ).to(tl.int32)
+    tl.store(inverse_permutation + offsets, ordered_destinations, mask=valid)
 
 
 @triton.jit
@@ -1004,7 +1163,7 @@ def _quantize_scatter_int8_single_kernel(
             x = tl.load(base + offsets)
         quotient = tl.div_rn(x.to(tl.float32), scale)
         if USE_MAGIC:
-            q = _round_to_int8_even_magic(quotient)
+            q = _round_to_int8_even_magic_direct(quotient)
         else:
             q = _round_to_int8_even(quotient)
         for index in tl.static_range(top_k):
@@ -1043,7 +1202,7 @@ def _quantize_scatter_int8_persistent_kernel(
         eps = tl.full((), 1e-10, tl.float32).to(X.dtype.element_ty).to(tl.float32)
         amax = tl.maximum(amax, eps) + nan_term
         scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
-        q = _round_to_int8_even_magic(tl.div_rn(xf, scale))
+        q = _round_to_int8_even_magic_direct(tl.div_rn(xf, scale))
         flat_id = row * top_k
         for index in tl.static_range(top_k):
             destination = tl.load(inverse_permutation + flat_id + index)
@@ -1279,7 +1438,7 @@ def _unsort_weighted_sum(cache, inverse, topk_weights, output, top_k):
     tokens, hidden_size = output.shape
     if (
         top_k == 8
-        and tokens >= 4096
+        and tokens >= 16
         and hidden_size >= 2048
         and topk_weights.dtype == torch.bfloat16
     ):
@@ -1369,21 +1528,53 @@ def _align_experts_inverse(topk_ids, num_experts, inverse_permutation):
     numel = topk_ids.numel()
     device = topk_ids.device
     counts = torch.empty(num_experts, dtype=torch.int32, device=device)
+    if num_experts in (8, 256) and numel <= 2048:
+        block_c = max(16, triton.next_power_of_2(numel))
+        _moe_sort_routes_kernel[(1,)](
+            topk_ids,
+            counts,
+            inverse_permutation,
+            numel,
+            EXPERTS=num_experts,
+            BLOCK_C=block_c,
+            LOG_C=block_c.bit_length() - 1,
+            SINGLE=True,
+        )
+        return counts
+
     row_start = torch.empty_like(counts)
+    # FP32 gather represents every destination exactly below 2**24.
+    packed = num_experts == 256 and numel < (1 << 24)
     block_c = 256
+    if packed:
+        block_c = 2048 if numel >= 16384 else 1024
     num_chunks = triton.cdiv(numel, block_c)
     chunk_counts = torch.empty(
         num_chunks * num_experts, dtype=torch.int32, device=device
     )
     chunk_offs = torch.empty_like(chunk_counts)
-    _moe_align_chunkcount_kernel[(num_chunks,)](
-        topk_ids,
-        chunk_counts,
-        numel,
-        num_experts,
-        NUM_EXPERTS_PAD=triton.next_power_of_2(num_experts),
-        BLOCK_C=block_c,
-    )
+    if packed:
+        routes = torch.empty(num_chunks * block_c, dtype=torch.int32, device=device)
+        _moe_sort_routes_kernel[(num_chunks,)](
+            topk_ids,
+            chunk_counts,
+            routes,
+            numel,
+            EXPERTS=num_experts,
+            BLOCK_C=block_c,
+            LOG_C=block_c.bit_length() - 1,
+            SINGLE=False,
+        )
+    else:
+        routes = topk_ids
+        _moe_align_chunkcount_kernel[(num_chunks,)](
+            topk_ids,
+            chunk_counts,
+            numel,
+            num_experts,
+            NUM_EXPERTS_PAD=triton.next_power_of_2(num_experts),
+            BLOCK_C=block_c,
+        )
     _moe_align_chunkmeta_kernel[(1,)](
         chunk_counts,
         counts,
@@ -1393,14 +1584,16 @@ def _align_experts_inverse(topk_ids, num_experts, inverse_permutation):
         num_chunks,
         BLOCK_E=triton.next_power_of_2(num_experts),
     )
-    if 32768 <= numel < (1 << 24):
+    if packed or 32768 <= numel < (1 << 24):
         _moe_align_inverse_contiguous_kernel[(num_chunks,)](
-            topk_ids,
+            routes,
             inverse_permutation,
             chunk_offs,
             numel,
             num_experts,
             BLOCK_C=block_c,
+            PACKED=packed,
+            LOG_C=block_c.bit_length() - 1,
         )
     else:
         _moe_align_inverse_chunkscatter_kernel[(num_chunks,)](
@@ -1498,6 +1691,11 @@ def _gather_quantize_int8(
 
 def _gemm_config(m, n, k, groups):
     average_group_m = (m + groups - 1) // groups
+    # Allow for uneven routing near a tile boundary. An extra M tile
+    # reloads both large expert panels even for a single overflow row.
+    if groups == 8 and min(n, k) >= 4096 and max(n, k) >= 8192:
+        if 8 < average_group_m <= 32:
+            average_group_m += (average_group_m + 7) // 8
     if average_group_m <= 16:
         block_m = 16
     elif average_group_m <= 32:
@@ -1517,9 +1715,9 @@ def _grouped_matmul_int8(x, weight, x_scale, weight_scale, group_list, out_dtype
     block_m, block_n, block_k = _gemm_config(x.shape[0], n, k, groups)
     if k >= 512:
         block_k = 512
-    if k >= 1024 and n >= 256:
-        block_n = 256
-    elif k <= 256 and n >= 256:
+    if k == 128 and n % 512 == 0 and 64 * groups < x.shape[0] <= 192 * groups:
+        block_m, block_n = 64, 512
+    elif (k == 512 or k >= 1024 or k <= 256) and n >= 256:
         block_n = 256
     with torch_device_fn.device(x.device):
         num_cores = _get_aic_core_num(x.device.index)
@@ -1528,6 +1726,37 @@ def _grouped_matmul_int8(x, weight, x_scale, weight_scale, group_list, out_dtype
             if k >= 512
             else {}
         )
+        rows = x.shape[0]
+        if (
+            groups == 256
+            and n == 2048
+            and rows <= (1 << 17)
+            and (
+                (k == 128 and rows > 32 * groups)
+                or (k == 512 and 64 * groups < rows <= 192 * groups)
+            )
+        ):
+            if k == 128:
+                block_m, block_n = 64, 512
+            # Rounding up per expert adds at most one extra tile per group.
+            chunks = 1 + triton.cdiv(rows, groups * block_m)
+            table = torch.empty(1 + groups * chunks, dtype=torch.int32, device=x.device)
+            _build_down_tiles_kernel[(chunks,)](group_list, table, block_m)
+            _scheduled_down_kernel[(num_cores,)](
+                x,
+                weight,
+                output,
+                x_scale,
+                weight_scale,
+                table,
+                N=n,
+                K=k,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_K=block_k,
+                **pipeline,
+            )
+            return output
         _grouped_matmul_int8_kernel[(num_cores,)](
             x,
             weight,
@@ -1623,7 +1852,15 @@ def _grouped_matmul_silu_quant_int8(
     if k >= 1024:
         block_k = 256
     block_n = triton.next_power_of_2(n)
-    block_m = min(block_m, max(16, 4096 // block_n))
+    # The direct INT8 conversion reduces UB pressure enough for a full
+    # 128-column expert tile. Reuse both weight panels across more rows.
+    wide_m = n == 128 and k >= 1024 and k % 512 == 0 and x.shape[0] > 32 * groups
+    if wide_m:
+        block_m, block_k = 128, 512
+        pipeline = dict(multibuffer=True, unit_flag=True, sync_solver=False)
+    else:
+        block_m = min(block_m, max(16, 4096 // block_n))
+        pipeline = {}
     with torch_device_fn.device(x.device):
         num_cores = _get_aic_core_num(x.device.index)
         _grouped_matmul_silu_int8_kernel[(num_cores,)](
@@ -1641,9 +1878,11 @@ def _grouped_matmul_silu_quant_int8(
             BLOCK_N=block_n,
             BLOCK_K=block_k,
             FUSE_QUANT=True,
+            DIRECT_QUANT=wide_m,
             storage_dtype=tl.bfloat16
             if storage_dtype == torch.bfloat16
             else tl.float16,
+            **pipeline,
         )
     return output, output_scale
 
@@ -1677,13 +1916,13 @@ def _quantize_int8(x, tile_amax=None, tile_nan=None):
     if rows == 0:
         return quantized, scale
     if columns == 512 and not use_stats:
-        _int8_quantize_rows_resident_magic_kernel[(triton.cdiv(rows, 16),)](
+        _int8_quantize_rows_resident_magic_kernel[(triton.cdiv(rows, 32),)](
             x,
             quantized,
             scale,
             rows,
             K=columns,
-            ROWS=16,
+            ROWS=32,
             BLOCK_K=columns,
             num_warps=4,
         )
@@ -1857,7 +2096,6 @@ def fused_experts_int8(
         current_hidden = hidden_states[begin:end]
         current_topk_ids = topk_ids[begin:end]
         current_topk_weights = topk_weights[begin:end]
-        tokens_in_chunk = end - begin
         if current_topk_ids.numel() <= 2 and hidden_size <= 512 and n <= 1024:
             _tiny_decode_moe_int8(
                 current_hidden,
@@ -1883,7 +2121,9 @@ def fused_experts_int8(
                 num_experts,
             )
         else:
-            if current_topk_ids.numel() > 256:
+            if current_topk_ids.numel() > 256 or (
+                num_experts in (8, 256) and current_topk_ids.numel() >= 64
+            ):
                 inverse_permutation = torch.empty(
                     current_topk_ids.numel(),
                     dtype=torch.int32,
