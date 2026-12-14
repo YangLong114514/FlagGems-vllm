@@ -2095,3 +2095,158 @@ M=16384 的 down MAC ratio 从约 0.288 提升到 0.379，Native 约为 0.408。
 - 对基线和候选固定权重、激活、scale、`topk_ids` 和 `topk_weights`，交替运行 A/B。路由与调度候选同时测试均匀和偏斜路由，并记录活跃 expert 数和每个 expert 的行数分布。
 - 路由候选逐项检查 counts、inverse 与原实现一致。量化候选沿用现有 INT8 和 scale 对拍，并覆盖 BF16/FP16、NaN/Inf、halfway 和尾块。性能以完整 MoE 的设备时间判断，包含新增元数据构造与数据搬运。保留候选前复跑第 24.3 节正确性组合和第 31.3 节的 25 Shape benchmark。
 - 本节时延来自前述设备记录。inverse 和单 M tile 映射已做 CPU 等价性检查，候选的昇腾端性能待测。
+
+
+
+## 34. 第 33 节候选的实测结果
+
+先拉取远程 `80f8041` 并复测基线，再分别验证 inverse 连续写和单 M tile 映射。基线 25 Shape 几何平均为 0.828993，与第 31.3 节的 0.829100 一致；基线正确性为 30 passed。
+
+### 34.1 inverse 连续写
+
+候选在完整 256 项 chunk 内按 `(local_id, sorted_lane)` 还原原始 lane 顺序并连续写 inverse，非整除尾 chunk 保留原 scatter。实际适配中发现：
+
+- Ascend `tl.gather` 不支持 int32，destination 改为 FP32 gather 后转回 int32；启用范围限制为 `numel<2^24`，保证整数值精确。
+- `al.sort` 不支持 int32 排序，restore key 使用 FP32；两个 8 位索引组合后的 key 可精确表示。
+- 非整除 chunk 的 gather 会产生错误结果，因此只对完整 chunk 使用连续写，尾 chunk 不改动。
+- 启用阈值为 `numel>=32768`，小路由不做额外排序。
+
+均匀、偏斜、单 expert 和非整除 chunk 的 counts/inverse 均与原实现逐项一致。性能：
+
+| 场景 | 原 route | 混合连续写 route | 比值 |
+|---|---:|---:|---:|
+| M=1036/E=256/top-k=8 | 0.333628 ms | 0.329852 ms | 1.011x，基本持平 |
+| M=16384/E=256/top-k=8 | 0.802226 ms | 0.360311 ms | **2.226x** |
+
+### 34.2 单 M tile 映射
+
+`num_m_tiles==1` 时使用 `tile_m=0、tile_n=组内线性任务号`，其他情况保持原 panel/gcd 映射。最终使用 if/else 后统一返回；早返回版本在 `num_m_tiles>1` 编译路径上失败，已修正。
+
+| Shape | 原 G1 | 简化映射 G1 | 变化 | 输出 |
+|---|---:|---:|---:|---|
+| DeepSeek M=1 | 0.281272 ms | 0.288908 ms | +2.7%，小 Shape 波动 | 完全一致 |
+| DeepSeek M=16 | 2.510944 ms | 2.469396 ms | -1.7% | 完全一致 |
+| DeepSeek M=256 | 6.353668 ms | 6.271752 ms | -1.3% | 完全一致 |
+
+该优化只减少调度计算，不改变权重布局。DeepSeek 家族跨轮几何平均为 0.842358 -> 0.840955，不能据此宣称家族级收益；保留它的依据是单 kernel 小幅收益、语义一致和其他家族没有明显回退。
+
+### 34.3 整合正确性与全量性能
+
+完整组合增加大路由和尾 chunk 覆盖，结果为 **32 passed**；两个生产文件的无 Torch compute fallback 检查均为 0 violations，Python 语法和 `git diff --check` 通过。
+
+```bash
+PYTHONPATH="src:$PYTHONPATH" ASCEND_RT_VISIBLE_DEVICES=2 \
+pytest --confcutdir=benchmark -q -s benchmark/test_fused_moe_int8.py \
+  --mode kernel --record json \
+  --output .pytest_cache/fused_moe_int8_25_kernel_section33_candidates.json
+# 1 passed in 372.71s，25 Shape 全部 SUCCESS
+```
+
+| 指标 | 远程基线复测 | 整合候选后 |
+|---|---:|---:|
+| 全量 25 Shape 几何平均 | 0.828993 | **0.845169** |
+| 全量 25 Shape 算术平均 | 0.836749 | **0.853821** |
+| Qwen 10 Shape 几何平均 | 0.830374 | **0.876731** |
+| Qwen I=128 几何平均 | 0.941399 | **1.005170** |
+| Qwen I=512 几何平均 | 0.732443 | **0.764703** |
+| DeepSeek 几何平均 | 0.842358 | 0.840955 |
+| Mixtral 几何平均 | 0.771604 | 0.772990 |
+| 285B 几何平均 | 1.007270 | 0.976200 |
+
+Qwen I=128 的 M=4435/4108/13422/16384 正式 SpeedUp 分别为 **1.050177、1.040139、1.022965、1.054466**，均已超过 Native。Qwen I=512 对应大 Shape 也提升到约 0.76～0.80。DeepSeek 和 285B 的跨轮 Native/路由波动不应归因于这两个候选。
+
+### 34.4 未采用方向与当前状态
+
+第 33.3 节片上量化没有与本轮候选混合。它需要新的 Cube/AIV 同步、UB 生命周期和 epilogue 设计；第 26 节行块融合已回退，第 32 节 TensorView 路径存在工具链问题，因此本轮不宣称其实现或收益。`dsa.copy → L1 → tl.dot` 的最小示例已验证可用，可作为后续独立原型起点。
+
+本轮保留了 inverse 连续写和单 M tile 映射两处生产修改及新增的大路由测试，当前结果尚未提交或推送。
+
+
+
+## 35. 活跃 expert 紧凑表与并行 chunkmeta 实验
+
+第 34 节整合后，继续评估小 expert GEMM 和大路由元数据两条路径。两者都没有形成可保留的收益，生产实现保持第 34 节版本。
+
+### 35.1 活跃 expert 紧凑表
+
+小 Shape 中大量 group 行数为 0。候选把非空 group 压成紧凑表，表长取 `next_power_of_2(numel)`，G1/G2 共用该表，避免 CPU 同步和按实际活跃数重新编译。性能包含构表、G1、MidQ 和 G2 的完整设备时间。
+
+| Shape | 当前实现 (ms) | 紧凑表 (ms) | 比值 | 输出 |
+|---|---:|---:|---:|---|
+| DeepSeek M=1 | 0.587880 | 0.690776 | 0.851x | 完全一致 |
+| DeepSeek M=4 | 1.259868 | 1.258088 | 1.001x | 完全一致 |
+| DeepSeek M=16 | 3.612284 | 3.653784 | 0.989x | 完全一致 |
+
+M=1 的额外构表和 indirect expert id 开销明显，M=4 没有净收益，M=16 也略回退，因此不采用。M=256 时活跃 expert 接近总数，更没有压缩价值。
+
+### 35.2 按 expert 并行 chunkmeta
+
+原单核 meta 同时计算 counts、row_start 和 chunk_offs。候选拆成 counts 并行、单 program cumsum、chunk_offs 并行三个 kernel，并复用第 34 节的 inverse 连续写。counts/inverse 均正确，但增加 launch 和按 expert 的长循环后总 route 明显回退：
+
+| Shape | 当前 route (ms) | 并行 meta (ms) | 比值 |
+|---|---:|---:|---:|
+| M=1036 | 0.335684 | 0.466038 | 0.720x |
+| M=16384 | 0.357475 | 1.099163 | 0.325x |
+
+并行拆分没有改善全局内存访问，反而增加两次 launch 和重复的 strided 标量访问，因此不采用。大 Route+Q1 的后续重点应是 Q1 激活 scatter 本身，而不是继续拆分这段小型元数据计算。
+
+### 35.3 当前保留结果
+
+第 34 节结果不变：32 passed，25 Shape 全部 SUCCESS，全量几何平均 SpeedUp 为 0.845169，Qwen I=128 四个大 Shape 均超过 Native。两个实验仅记录在 `.pytest_cache/bench_compact_active_experts.py` 和 `.pytest_cache/bench_parallel_chunkmeta.py`，没有生产代码变更。
+
+
+
+## 36. 第 34 节优化后的当前全量 Profile
+
+第 34 节加入 inverse 连续写和单 M tile 映射后，重新采集当前工作区完整 25 Shape、Native/FlagGems 共 50 份 Profile。采集口径与第 29 节一致，原始数据位于 `.pytest_cache/ascend_int8_distribution/`，此前全量数据备份在 `.pytest_cache/ascend_int8_distribution_pre_section34/`。
+
+### 36.1 当前总体性能
+
+| 指标 | 第 29 节 | 当前 |
+|---|---:|---:|
+| Native 总设备时间 | 82.576620 ms | 82.160428 ms |
+| FlagGems 总设备时间 | 102.169112 ms | **96.838744 ms** |
+| FlagGems-Native 总差距 | 19.592492 ms | **14.678316 ms** |
+| Profile SpeedUp 几何平均 | 0.806769 | **0.853895** |
+| Profile SpeedUp 算术平均 | 0.819002 | **0.862937** |
+
+当前正式 benchmark 的几何平均为 0.845169，和本轮 Profile 的 0.853895 接近。当前总差距相比第 29 节继续缩小约 25.1%。
+
+### 36.2 当前阶段差异
+
+| 阶段 | Native Total | Gems Total | Gems-Native | 总差距贡献 |
+|---|---:|---:|---:|---:|
+| Route+Q1 | 4.745184 | 8.296160 | +3.550976 | 24.19% |
+| GEMM1 | 48.015780 | 48.914056 | +0.898276 | 6.12% |
+| MidQ | 0.146336 | 8.247348 | +8.101012 | 55.19% |
+| GEMM2 | 24.202248 | 27.510812 | +3.308564 | 22.54% |
+| Unpermute | 4.071560 | 3.870368 | -0.201192 | -1.37% |
+| Other | 0.979320 | 0 | -0.979320 | -6.67% |
+| Total | 82.160428 | 96.838744 | +14.678316 | 100% |
+
+考虑 Native 的 GEMM1 已包含中间量化，公平的合并口径为：Native GEMM1+MidQ 48.162116 ms，FlagGems 57.161404 ms，差距 8.999288 ms，占总差距 61.31%。其中独立 MidQ 仍是最大单项差距；Route+Q1 和 GEMM2 已比第 29 节明显下降。
+
+### 36.3 当前家族差异
+
+| Family | Native Total | Gems Total | 家族 SpeedUp | Gems 阶段分布 |
+|---|---:|---:|---:|---|
+| Mixtral | 7.045096 | 9.173876 | 0.767952 | GEMM1 55.3%、GEMM2 33.3%、MidQ 6.5% |
+| DeepSeek | 25.864476 | 32.067272 | 0.806569 | GEMM1 66.4%、GEMM2 30.8% |
+| Qwen I=128 | 11.404604 | 11.068072 | **1.030406** | Route+Q1 28.1%、GEMM1 32.2%、GEMM2 25.4% |
+| Qwen I=512 | 13.639384 | 17.829796 | 0.764977 | GEMM2 26.5%、Route+Q1 18.1%、MidQ 17.5% |
+| 285B | 24.206868 | 26.699728 | 0.906634 | GEMM1 51.5%、GEMM2 26.4%、MidQ 16.1% |
+
+Qwen I=128 家族总量已快于 Native。四个大 Shape 的 Profile SpeedUp 分别为 M=4435 1.062966、M=4108 1.025668、M=13422 1.020822、M=16384 1.050664。285B decode 为 1.134020，DeepSeek M=1 为 1.009356。
+
+### 36.4 代表 Shape 当前数据
+
+| Shape | Native | FlagGems | SpeedUp | 当前主要差距 |
+|---|---:|---:|---:|---|
+| Qwen I=128 M=16384 | 4.309416 | 4.101612 | **1.050664** | Route+Q1 +0.470020；G1/G2/Unpermute 均更快 |
+| Qwen I=512 M=16384 | 4.880872 | 6.464348 | 0.755045 | MidQ +1.287884、Route +0.528568、GEMM2 +0.261116；G1 快 0.377328 |
+| DeepSeek M=256 | 7.584220 | 9.727292 | 0.779685 | GEMM1 +1.418984、GEMM2 +0.508988 |
+| Mixtral M=512 | 1.750952 | 2.106148 | 0.831353 | MidQ +0.205396、GEMM2 +0.096916、Route +0.082952；G1 略快 |
+| 285B prefill | 23.803252 | 26.343812 | 0.903561 | MidQ +4.288444、Route +0.536448、GEMM2 +0.316688；G1 快 2.516204 |
+| 285B decode | 0.403616 | 0.355916 | **1.134020** | 已反超 |
+
+Qwen I=512 M=16384 的 down MAC ratio 当前为 0.387，Native 为 0.403，已明显接近。当前优先级是 MidQ、Route+Q1、DeepSeek grouped GEMM；不应再把 Qwen down GEMM 视为主要瓶颈。50 份 Profile 的阶段和均与总设备时间一致。
