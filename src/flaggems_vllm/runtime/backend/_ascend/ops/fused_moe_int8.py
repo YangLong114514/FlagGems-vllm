@@ -778,6 +778,47 @@ def _moe_align_inverse_chunkscatter_kernel(
 
 
 @triton.jit
+def _moe_align_inverse_contiguous_kernel(
+    topk_ids,
+    inverse_permutation,
+    chunk_offs,
+    numel,
+    num_experts,
+    BLOCK_C: tl.constexpr,
+):
+    c = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK_C)
+    offsets = c * BLOCK_C + lanes
+    valid = offsets < numel
+    ids = tl.load(topk_ids + offsets, mask=valid, other=0).to(tl.int32)
+    keys = ids.to(tl.float32) * 4096.0 + lanes.to(tl.float32)
+    keys = tl.where(valid, keys, 1e30)
+    sorted_keys = al.sort(keys, dim=0)
+    sorted_ids = tl.where(valid, sorted_keys, 0.0).to(tl.int32)
+    experts = sorted_ids >> 12
+    local_ids = sorted_ids & 4095
+    run = tl.associative_scan((sorted_ids & 0x7FFFF000) | 1, 0, _moe_keyed_add)
+    local_rank = (run - 1) & 4095
+    base = tl.load(chunk_offs + c * num_experts + experts, mask=valid, other=0)
+    destinations = base + local_rank
+    if (c + 1) * BLOCK_C <= numel:
+        restore_keys = (local_ids * BLOCK_C + lanes).to(tl.float32)
+        restore_keys = tl.where(valid, restore_keys, BLOCK_C - 1)
+        restore_keys = al.sort(restore_keys, dim=0)
+        restore_lanes = restore_keys.to(tl.int32) & (BLOCK_C - 1)
+        ordered_destinations = tl.gather(
+            destinations.to(tl.float32), restore_lanes, axis=0
+        ).to(tl.int32)
+        tl.store(inverse_permutation + offsets, ordered_destinations, mask=valid)
+    else:
+        tl.store(
+            inverse_permutation + c * BLOCK_C + local_ids,
+            destinations,
+            mask=valid,
+        )
+
+
+@triton.jit
 def _quantize_scatter_int8_kernel(
     X,
     inverse_permutation,
@@ -1330,14 +1371,24 @@ def _align_experts_inverse(topk_ids, num_experts, inverse_permutation):
         num_chunks,
         BLOCK_E=triton.next_power_of_2(num_experts),
     )
-    _moe_align_inverse_chunkscatter_kernel[(num_chunks,)](
-        topk_ids,
-        inverse_permutation,
-        chunk_offs,
-        numel,
-        num_experts,
-        BLOCK_C=block_c,
-    )
+    if 32768 <= numel < (1 << 24):
+        _moe_align_inverse_contiguous_kernel[(num_chunks,)](
+            topk_ids,
+            inverse_permutation,
+            chunk_offs,
+            numel,
+            num_experts,
+            BLOCK_C=block_c,
+        )
+    else:
+        _moe_align_inverse_chunkscatter_kernel[(num_chunks,)](
+            topk_ids,
+            inverse_permutation,
+            chunk_offs,
+            numel,
+            num_experts,
+            BLOCK_C=block_c,
+        )
     return counts
 
 
