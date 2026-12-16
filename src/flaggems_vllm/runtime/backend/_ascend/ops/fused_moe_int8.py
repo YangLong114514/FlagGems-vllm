@@ -321,6 +321,7 @@ def _grouped_matmul_int8_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    DIRECT_ROUTES: tl.constexpr = False,
 ):
     total_cores = tl.num_programs(0)
     core_idx = tl.program_id(0)
@@ -329,8 +330,13 @@ def _grouped_matmul_int8_kernel(
     group_start = 0
     group_end = 0
 
-    for group_idx in range(GROUPS):
-        group_m = tl.load(group_list + group_idx).to(tl.int32)
+    for slot in range(GROUPS):
+        if DIRECT_ROUTES:
+            group_idx = tl.load(group_list + slot).to(tl.int32)
+            group_m = 1
+        else:
+            group_idx = slot
+            group_m = tl.load(group_list + slot).to(tl.int32)
         group_end = group_start + group_m
         num_m_tiles = tl.cdiv(group_m, BLOCK_M)
         current_count = last_count + num_m_tiles * num_n_tiles
@@ -383,6 +389,7 @@ def _grouped_matmul_silu_int8_kernel(
     FUSE_QUANT: tl.constexpr,
     storage_dtype: tl.constexpr,
     DIRECT_QUANT: tl.constexpr = False,
+    DIRECT_ROUTES: tl.constexpr = False,
 ):
     total_cores = tl.num_programs(0)
     core_idx = tl.program_id(0)
@@ -392,8 +399,13 @@ def _grouped_matmul_silu_int8_kernel(
     group_start = 0
     group_end = 0
 
-    for group_idx in range(GROUPS):
-        group_m = tl.load(group_list + group_idx).to(tl.int32)
+    for slot in range(GROUPS):
+        if DIRECT_ROUTES:
+            group_idx = tl.load(group_list + slot).to(tl.int32)
+            group_m = 1
+        else:
+            group_idx = slot
+            group_m = tl.load(group_list + slot).to(tl.int32)
         group_end = group_start + group_m
         num_m_tiles = tl.cdiv(group_m, BLOCK_M)
         current_count = last_count + num_m_tiles * num_n_tiles
@@ -1148,7 +1160,10 @@ def _quantize_scatter_int8_single_kernel(
     scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
     flat_id = tl.program_id(0) * top_k
     for index in tl.static_range(top_k):
-        destination = tl.load(inverse_permutation + flat_id + index)
+        if inverse_permutation is None:
+            destination = flat_id + index
+        else:
+            destination = tl.load(inverse_permutation + flat_id + index)
         tl.store(scales + destination, scale)
 
     for step in tl.range(0, STEPS):
@@ -1167,7 +1182,12 @@ def _quantize_scatter_int8_single_kernel(
         else:
             q = _round_to_int8_even(quotient)
         for index in tl.static_range(top_k):
-            destination64 = tl.load(inverse_permutation + flat_id + index).to(tl.int64)
+            if inverse_permutation is None:
+                destination64 = (flat_id + index).to(tl.int64)
+            else:
+                destination64 = tl.load(inverse_permutation + flat_id + index).to(
+                    tl.int64
+                )
             if MASK_K:
                 tl.store(Q + destination64 * K + offsets, q, mask=mask)
             else:
@@ -1410,7 +1430,10 @@ def _moe_unsort_weighted_sum_kernel(
     mask_n = offsets_n < K
     accumulator = tl.zeros((BLOCK_N,), dtype=tl.float32)
     for index in tl.static_range(top_k):
-        position = tl.load(inv_perm + token * top_k + index).to(tl.int64)
+        if inv_perm is None:
+            position = (token * top_k + index).to(tl.int64)
+        else:
+            position = tl.load(inv_perm + token * top_k + index).to(tl.int64)
         if MASK_N:
             value = tl.load(
                 C + position * K + offsets_n,
@@ -1617,7 +1640,8 @@ def _gather_quantize_int8(
         sorted_size, hidden_size, dtype=torch.int8, device=hidden.device
     )
     scales = torch.empty(sorted_size, 1, dtype=torch.float32, device=hidden.device)
-    if inverse_permutation is None:
+    # With neither permutation, single-token decode keeps the router order.
+    if inverse_permutation is None and sorted_token_ids is not None:
         inverse_permutation = torch.empty(
             sorted_size, dtype=torch.int32, device=hidden.device
         )
@@ -1718,7 +1742,9 @@ def _gemm_config(m, n, k, groups):
     return block_m, block_n, block_k
 
 
-def _grouped_matmul_int8(x, weight, x_scale, weight_scale, group_list, out_dtype):
+def _grouped_matmul_int8(
+    x, weight, x_scale, weight_scale, group_list, out_dtype, direct=False
+):
     groups, n, k = weight.shape
     output = torch.empty((x.shape[0], n), dtype=out_dtype, device=x.device)
     block_m, block_n, block_k = _gemm_config(x.shape[0], n, k, groups)
@@ -1728,6 +1754,8 @@ def _grouped_matmul_int8(x, weight, x_scale, weight_scale, group_list, out_dtype
         block_m, block_n = 64, 512
     elif (k == 512 or k >= 1024 or k <= 256) and n >= 256:
         block_n = 256
+    if direct and max(n, k) >= 7168 and k % 1024 == 0:
+        block_n, block_k = 64, 1024
     with torch_device_fn.device(x.device):
         num_cores = _get_aic_core_num(x.device.index)
         pipeline = (
@@ -1746,7 +1774,9 @@ def _grouped_matmul_int8(x, weight, x_scale, weight_scale, group_list, out_dtype
             )
         ):
             if k == 128:
-                block_m, block_n = 64, 512
+                # Allow for modest imbalance without padding 33-36 rows to 64.
+                block_m = 48 if rows <= 36 * groups else 64
+                block_n = 512
             # Rounding up per expert adds at most one extra tile per group.
             chunks = 1 + triton.cdiv(rows, groups * block_m)
             table = torch.empty(1 + groups * chunks, dtype=torch.int32, device=x.device)
@@ -1773,7 +1803,8 @@ def _grouped_matmul_int8(x, weight, x_scale, weight_scale, group_list, out_dtype
             x_scale,
             weight_scale,
             group_list,
-            GROUPS=groups,
+            GROUPS=x.shape[0] if direct else groups,
+            DIRECT_ROUTES=direct,
             N=n,
             K=k,
             BLOCK_M=block_m,
@@ -1784,11 +1815,16 @@ def _grouped_matmul_int8(x, weight, x_scale, weight_scale, group_list, out_dtype
     return output
 
 
-def _grouped_matmul_silu_int8(x, weight, x_scale, weight_scale, group_list, out_dtype):
+def _grouped_matmul_silu_int8(
+    x, weight, x_scale, weight_scale, group_list, out_dtype, direct=False
+):
     groups, _, k = weight.shape
     n = weight.shape[1] // 2
     output = torch.empty((x.shape[0], n), dtype=out_dtype, device=x.device)
     block_m, block_n, block_k = _gemm_config(x.shape[0], n, k, groups)
+    if direct and max(n, k) >= 7168 and k % 1024 == 0:
+        # Narrower panels expose more parallel work for one routed row.
+        block_n, block_k = 64, 1024
     num_n_tiles = triton.cdiv(n, block_n)
     emit_stats = n >= 4096 and x.shape[0] >= 128
     if emit_stats:
@@ -1835,7 +1871,8 @@ def _grouped_matmul_silu_int8(x, weight, x_scale, weight_scale, group_list, out_
                 x_scale,
                 weight_scale,
                 group_list,
-                GROUPS=groups,
+                GROUPS=x.shape[0] if direct else groups,
+                DIRECT_ROUTES=direct,
                 N=n,
                 K=k,
                 BLOCK_M=block_m,
@@ -2126,7 +2163,22 @@ def fused_experts_int8(
                 output[begin:end],
             )
             continue
-        if current_topk_ids.numel() <= 32 and hidden_size <= 2048:
+        # A single token already provides one row per selected expert.
+        # Both GEMMs can index the weights by top-k ID without sorting.
+        direct = (
+            end - begin == 1
+            and n >= 4096
+            and (
+                (hidden_size == 4096 and top_k in (2, 8))
+                or (hidden_size == 7168 and top_k == 8)
+            )
+        )
+        if direct:
+            group_list = current_topk_ids
+            quantized_hidden, hidden_scale, inverse_permutation = _gather_quantize_int8(
+                current_hidden, current_topk_ids, None
+            )
+        elif current_topk_ids.numel() <= 32 and hidden_size <= 2048:
             (
                 sorted_token_ids,
                 group_list,
@@ -2186,6 +2238,7 @@ def fused_experts_int8(
                 w1_scale,
                 group_list,
                 dtype,
+                direct=direct,
             )
             quantized_cache2, cache2_scale = _quantize_int8(
                 cache2, tile_amax, tile_nan
@@ -2210,6 +2263,7 @@ def fused_experts_int8(
                 w2_scale,
                 group_list,
                 dtype,
+                direct=direct,
             )
             _unsort_weighted_sum(
                 cache3,

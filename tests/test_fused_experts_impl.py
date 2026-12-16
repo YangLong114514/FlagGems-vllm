@@ -1054,7 +1054,7 @@ def test_fused_moe_int8_ascend_sorted_routes(experts, rows):
 
 
 @pytest.mark.fused_experts_impl
-@pytest.mark.parametrize("k,rows", [(128, 8193), (512, 16385)])
+@pytest.mark.parametrize("k,rows", [(128, 8193), (128, 9217), (512, 16385)])
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
 def test_fused_moe_int8_ascend_scheduled_down(k, rows):
     from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
@@ -1084,6 +1084,45 @@ def test_fused_moe_int8_ascend_scheduled_down(k, rows):
     actual = run(0, rows, 0, 256)
     assert torch.equal(actual[:129], run(0, 129, 0, 128))
     assert torch.equal(actual[129:], run(129, rows, 128, 256))
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.parametrize(
+    "hidden,intermediate,topk",
+    [(4096, 2048, 2), (4096, 4096, 8), (7168, 2048, 8)],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
+def test_fused_moe_int8_ascend_direct_routes(hidden, intermediate, topk, dtype):
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
+        fused_experts_int8,
+    )
+
+    torch.manual_seed(43)
+    experts = 8
+    x = torch.randn(2, hidden, dtype=dtype, device=device)
+    w1 = torch.randint(
+        -127, 128, (experts, 2 * intermediate, hidden), dtype=torch.int8, device=device
+    )
+    w2 = torch.randint(
+        -127, 128, (experts, hidden, intermediate), dtype=torch.int8, device=device
+    )
+    s1 = torch.rand(experts, 2 * intermediate, device=device) * 0.01
+    s2 = torch.rand(experts, hidden, device=device) * 0.01
+    weights = torch.rand(2, topk, dtype=dtype, device=device)
+    ids = torch.tensor(
+        [[7, 0, 6, 3, 2, 1, 4, 5], [6, 6, 0, 7, 6, 3, 2, 0]],
+        dtype=torch.int32,
+        device=device,
+    )[:, :topk].contiguous()
+    # Two tokens take the sorted path, including repeated expert IDs.
+    expected = fused_experts_int8(x, w1, w2, weights, ids, False, s1, s2)
+    for row in range(2):
+        sl = slice(row, row + 1)
+        value = x[sl].clone()
+        actual = fused_experts_int8(value, w1, w2, weights[sl], ids[sl], True, s1, s2)
+        assert actual.data_ptr() == value.data_ptr()
+        torch.testing.assert_close(actual, expected[sl], rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.fused_experts_impl
