@@ -41,34 +41,30 @@ def _block_indexer(
     num_n_tiles: tl.constexpr,
     BLOCK_THRESHOLD: tl.constexpr,
 ):
-    if num_m_tiles == 1:
-        tile_m = 0
-        tile_n = tile_idx_in_gemm
-    else:
-        threshold_n: tl.constexpr = BLOCK_THRESHOLD * num_n_tiles
-        full_panel_tasks = num_m_tiles * num_n_tiles // threshold_n * threshold_n
-        panel_m = (
-            BLOCK_THRESHOLD
-            if tile_idx_in_gemm < full_panel_tasks
-            else num_m_tiles % BLOCK_THRESHOLD
-        )
-        square_tasks = panel_m * BLOCK_THRESHOLD
-        local_tile = tile_idx_in_gemm % threshold_n % square_tasks
-        tile_m = local_tile % panel_m + tile_idx_in_gemm // threshold_n * BLOCK_THRESHOLD
+    threshold_n: tl.constexpr = BLOCK_THRESHOLD * num_n_tiles
+    full_panel_tasks = num_m_tiles * num_n_tiles // threshold_n * threshold_n
+    panel_m = (
+        BLOCK_THRESHOLD
+        if tile_idx_in_gemm < full_panel_tasks
+        else num_m_tiles % BLOCK_THRESHOLD
+    )
+    square_tasks = panel_m * BLOCK_THRESHOLD
+    local_tile = tile_idx_in_gemm % threshold_n % square_tasks
+    tile_m = local_tile % panel_m + tile_idx_in_gemm // threshold_n * BLOCK_THRESHOLD
 
-        full_panel_columns = panel_m * num_n_tiles // square_tasks * square_tasks
-        panel_n = (
-            BLOCK_THRESHOLD
-            if tile_idx_in_gemm % threshold_n < full_panel_columns
-            else num_n_tiles % BLOCK_THRESHOLD
-        )
-        x, y = panel_m, panel_n
-        while y != 0:
-            x, y = y, x % y
-        lcm = panel_m * panel_n // x
-        tile_n = (
-            local_tile + local_tile // lcm
-        ) % panel_n + tile_idx_in_gemm % threshold_n // square_tasks * BLOCK_THRESHOLD
+    full_panel_columns = panel_m * num_n_tiles // square_tasks * square_tasks
+    panel_n = (
+        BLOCK_THRESHOLD
+        if tile_idx_in_gemm % threshold_n < full_panel_columns
+        else num_n_tiles % BLOCK_THRESHOLD
+    )
+    x, y = panel_m, panel_n
+    while y != 0:
+        x, y = y, x % y
+    lcm = panel_m * panel_n // x
+    tile_n = (
+        local_tile + local_tile // lcm
+    ) % panel_n + tile_idx_in_gemm % threshold_n // square_tasks * BLOCK_THRESHOLD
     return tile_m, tile_n
 
 

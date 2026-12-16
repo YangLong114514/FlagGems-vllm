@@ -879,7 +879,7 @@ def test_fused_moe_int8(config):
 )
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
 def test_fused_moe_int8_ascend_dynamic_quant_scatter(config, special_values):
-    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
         _align_experts,
         _align_experts_inverse,
         _gather_quantize_int8,
@@ -891,9 +891,7 @@ def test_fused_moe_int8_ascend_dynamic_quant_scatter(config, special_values):
     hidden = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
     if special_values:
         halfways = torch.tensor(
-            [-128.0]
-            + [i + 0.5 for i in range(-128, 127)]
-            + [-0.5, 0.5, 127.0],
+            [-128.0] + [i + 0.5 for i in range(-128, 127)] + [-0.5, 0.5, 127.0],
             device=device,
             dtype=dtype,
         )
@@ -957,7 +955,7 @@ def test_fused_moe_int8_ascend_dynamic_quant_scatter(config, special_values):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
 def test_fused_moe_int8_ascend_quant_extrema(dtype):
-    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import _quantize_int8
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import _quantize_int8
 
     # Sweep the finite row maxima across exponents, including the largest value.
     info = torch.finfo(dtype)
@@ -1009,7 +1007,7 @@ def test_fused_moe_int8_ascend_quant_extrema(dtype):
 )
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
 def test_fused_moe_int8_ascend_quant_tile_stats(config, special_values):
-    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import _quantize_int8
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import _quantize_int8
 
     rows, columns = config
     torch.manual_seed(29)
@@ -1025,9 +1023,7 @@ def test_fused_moe_int8_ascend_quant_tile_stats(config, special_values):
         hidden[4].zero_()
         hidden[4, 0] = -0.0
         halfways = torch.tensor(
-            [-128.0]
-            + [i + 0.5 for i in range(-128, 127)]
-            + [-0.5, 0.5, 127.0],
+            [-128.0] + [i + 0.5 for i in range(-128, 127)] + [-0.5, 0.5, 127.0],
             device=device,
             dtype=hidden.dtype,
         )
@@ -1072,7 +1068,7 @@ def test_fused_moe_int8_ascend_quant_tile_stats(config, special_values):
 )
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
 def test_fused_moe_int8_ascend_sorted_routes(experts, rows):
-    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
         _align_experts_inverse,
     )
 
@@ -1091,9 +1087,7 @@ def test_fused_moe_int8_ascend_sorted_routes(experts, rows):
 @pytest.mark.parametrize("k,rows", [(128, 8193), (128, 9217), (512, 16385)])
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
 def test_fused_moe_int8_ascend_scheduled_down(k, rows):
-    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
-        _grouped_matmul_int8,
-    )
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import _grouped_matmul_int8
 
     torch.manual_seed(41)
     n = 2048
@@ -1128,9 +1122,7 @@ def test_fused_moe_int8_ascend_scheduled_down(k, rows):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
 def test_fused_moe_int8_ascend_direct_routes(hidden, intermediate, topk, dtype):
-    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
-        fused_experts_int8,
-    )
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import fused_experts_int8
 
     torch.manual_seed(43)
     experts = 8
@@ -1163,7 +1155,7 @@ def test_fused_moe_int8_ascend_direct_routes(hidden, intermediate, topk, dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires Ascend INT8 kernels")
 def test_fused_moe_int8_ascend_wide_quant(dtype):
-    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
         _grouped_matmul_silu_quant_int8,
     )
 
@@ -1213,7 +1205,7 @@ def test_fused_moe_int8_ascend_wide_quant(dtype):
 def test_fused_moe_int8_ascend_unsort_weighted_sum(config):
     import triton
 
-    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_int8 import (
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
         _moe_unsort_weighted_sum_kernel,
         _unsort_weighted_sum,
     )
@@ -1227,9 +1219,7 @@ def test_fused_moe_int8_ascend_unsort_weighted_sum(config):
     expected = torch.empty(num_tokens, hidden_size, device=device, dtype=torch.bfloat16)
     result = torch.empty_like(expected)
     block_n = min(1024, triton.next_power_of_2(hidden_size))
-    _moe_unsort_weighted_sum_kernel[
-        (num_tokens * triton.cdiv(hidden_size, block_n),)
-    ](
+    _moe_unsort_weighted_sum_kernel[(num_tokens * triton.cdiv(hidden_size, block_n),)](
         cache,
         inverse,
         weights,
@@ -1268,9 +1258,7 @@ def test_fused_moe_int8_ascend_production_baseline(config):
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     dtype = torch.bfloat16
     torch.manual_seed(0)
-    hidden_states = torch.randn(
-        num_tokens, hidden_size, device=device, dtype=dtype
-    )
+    hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
     w1_int8 = torch.randint(
         -128,
         127,
@@ -1286,11 +1274,15 @@ def test_fused_moe_int8_ascend_production_baseline(config):
         dtype=torch.int8,
     )
     w1_scale = (
-        torch.rand(num_experts, intermediate_size * 2, device=device) * 0.01 + 0.001
-    ).to(dtype).to(torch.float32)
+        (torch.rand(num_experts, intermediate_size * 2, device=device) * 0.01 + 0.001)
+        .to(dtype)
+        .to(torch.float32)
+    )
     w2_scale = (
-        torch.rand(num_experts, hidden_size, device=device) * 0.01 + 0.001
-    ).to(dtype).to(torch.float32)
+        (torch.rand(num_experts, hidden_size, device=device) * 0.01 + 0.001)
+        .to(dtype)
+        .to(torch.float32)
+    )
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
     topk_weights, topk_ids = make_topk_routing(gating, topk, dtype)
 
